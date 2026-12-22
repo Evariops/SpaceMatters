@@ -35,6 +35,28 @@ import Foundation
         #expect(JSONRPC.parse(line: line) == nil)
     }
 
+    /// An unanswered request leaves the host waiting until its own timeout. The
+    /// codes are the specification's: -32700 is not JSON, -32600 is JSON that is
+    /// not a request.
+    @Test(arguments: [
+        ("not json", -32700), (#"{"jsonrpc":"2.0","id":1,"meth"#, -32700),
+        (#"{"jsonrpc":"2.0","id":1}"#, -32600), ("[1,2,3]", -32600), ("42", -32600),
+    ])
+    func unreadableLinesAreAnsweredWithAnError(line: String, code: Int) throws {
+        let response = try #require(JSONRPC.refusal(line: line))
+        let error = try #require(response["error"] as? [String: Any])
+        #expect(error["code"] as? Int == code)
+        #expect(response["id"] != nil)
+        #expect(JSONSerialization.isValidJSONObject(response))
+    }
+
+    /// Silence is right for a blank line, and for a *response*: answering one
+    /// with an error is how two peers end up talking to themselves.
+    @Test(arguments: ["", "  \t ", #"{"jsonrpc":"2.0","id":3,"result":{}}"#])
+    func linesThatAskNothingGetNoAnswer(line: String) {
+        #expect(JSONRPC.refusal(line: line) == nil)
+    }
+
     @Test func paramsDefaultToEmptyWhenAbsent() {
         let request = JSONRPC.parse(line: #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
         #expect(request?.params.isEmpty == true)

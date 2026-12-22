@@ -5,14 +5,13 @@ import Foundation
 /// Connected mode's whole point: **no re-scan at all**, the session sees exactly
 /// the tree the user is looking at, and verdicts can be painted back onto the map.
 ///
-/// `@unchecked Sendable` with a `nonisolated(unsafe)` controller: only the handle
-/// is taken on the main actor. The tree walk itself then runs on the socket
+/// `@unchecked Sendable`: only the handle is taken on the main actor. The tree walk itself then runs on the socket
 /// thread over `FSNode`, whose reads are atomic or `gTreeLock`-guarded precisely
 /// so a reader outside the UI is safe — that is the same property the live scan
 /// relies on. Anything that *mutates* controller state hops back to main.
 final class LiveScanSource: MCPScanSource, @unchecked Sendable {
 
-    nonisolated(unsafe) private let controller: ScanController
+    private let controller: ScanController
 
     init(controller: ScanController) {
         self.controller = controller

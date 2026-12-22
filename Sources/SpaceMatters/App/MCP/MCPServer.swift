@@ -37,9 +37,12 @@ final class MCPServer: @unchecked Sendable {
     private let source: any MCPScanSource
     private let detachedReason: DetachedReason?
     /// Memoized `CleanupDiscovery.all()` — the walk costs seconds, and only
-    /// `cleanup_targets` needs it. Filled on first use, then reused for the
-    /// lifetime of the server.
-    private var discoveredTargets: [Cleanable]?
+    /// `cleanup_targets` needs it. Shared by every session of the running app,
+    /// each on its own thread, hence the lock; and an app stays open for weeks,
+    /// hence the expiry: a target cleaned since must not be offered again.
+    private let discoveryLock = NSLock()
+    private var discovered: (targets: [Cleanable], at: Date)?
+    private static let discoveryLifetime: TimeInterval = 300
 
     init(source: any MCPScanSource, detachedReason: DetachedReason? = nil) {
         self.source = source
@@ -49,11 +52,14 @@ final class MCPServer: @unchecked Sendable {
     // MARK: Transports
 
     func runStdio() -> Int32 {
-        JSONRPC.serve { [weak self] request in
-            guard let response = self?.respond(to: request) else { return }
-            JSONRPC.send(response)
-        }
+        JSONRPC.serve { respond(toLine: $0) }
         return 0
+    }
+
+    /// One line in, at most one message out — what both transports run on.
+    func respond(toLine line: String) -> [String: Any]? {
+        guard let request = JSONRPC.parse(line: line) else { return JSONRPC.refusal(line: line) }
+        return respond(to: request)
     }
 
     /// `nil` for a notification, which must never be answered.
@@ -176,6 +182,20 @@ final class MCPServer: @unchecked Sendable {
         max(1, min((arguments["limit"] as? NSNumber)?.intValue ?? fallback, 200))
     }
 
+    /// Text from the disk as it goes on the wire. A folder can be *named* with
+    /// line breaks: printed raw, one name would forge whole lines of a response
+    /// the model reads as this server's own words. Never shortened, unlike the
+    /// names of the digest — a path is there to be sent back.
+    static func printable(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
+        }))
+    }
+
+    private func wirePath(_ node: FSNode, _ index: TreeQuery.Index) -> String {
+        Self.printable(index.path(of: node))
+    }
+
     private func coldSuffix(_ node: FSNode) -> String {
         guard let age = TreeQuery.ageInDays(of: node), age >= 180 else { return "" }
         return "  cold:\(Int((age / 30.44).rounded()))mo"
@@ -233,10 +253,10 @@ final class MCPServer: @unchecked Sendable {
         let minBytes = try bytes(arguments, "min_size", default: 0)
         let rows = TreeQuery.top(of: node, limit: limit(arguments, default: 25), minBytes: minBytes)
         guard !rows.isEmpty else {
-            return caveat(full: false) + "no folder under \(index.path(of: node)) matches."
+            return caveat(full: false) + "no folder under \(wirePath(node, index)) matches."
         }
-        var out = caveat(full: false) + "Largest folders under \(index.path(of: node)), on-disk:\n"
-        for row in rows { out += "\(Format.bytes(row.sizeOnDisk))  \(index.path(of: row))\(coldSuffix(row))\n" }
+        var out = caveat(full: false) + "Largest folders under \(wirePath(node, index)), on-disk:\n"
+        for row in rows { out += "\(Format.bytes(row.sizeOnDisk))  \(wirePath(row, index))\(coldSuffix(row))\n" }
         return out
     }
 
@@ -251,11 +271,11 @@ final class MCPServer: @unchecked Sendable {
                          : TreeQuery.approximateTypes(of: node, limit: count)
         var out = caveat(full: false) + (whole
             ? "File types across the whole scan (exact):\n"
-            : "File types under \(index.path(of: node)) — ESTIMATED by attributing each "
+            : "File types under \(wirePath(node, index)) — ESTIMATED by attributing each "
               + "folder's bytes to its dominant extension; ranking is reliable, individual "
               + "totals are not:\n")
         for row in rows {
-            out += "\(Format.bytes(row.physical))  \(row.name)  \(Format.count(row.count)) files\n"
+            out += "\(Format.bytes(row.physical))  \(Self.printable(row.name))  \(Format.count(row.count)) files\n"
         }
         return out
     }
@@ -268,7 +288,7 @@ final class MCPServer: @unchecked Sendable {
         let minBytes = try bytes(arguments, "min_size", default: 0)
         let matches = TreeQuery.find(in: node, pattern: pattern, minBytes: minBytes)
         guard !matches.isEmpty else {
-            return caveat(full: false) + "no directory named \(pattern) under \(index.path(of: node)). "
+            return caveat(full: false) + "no directory named \(pattern) under \(wirePath(node, index)). "
                 + "Note: `find` matches directory names only — individual files are not tracked."
         }
         let shown = limit(arguments, default: 20)
@@ -277,7 +297,7 @@ final class MCPServer: @unchecked Sendable {
             + "\(Format.count(Int64(matches.count))) directories matching \(pattern), "
             + "\(Format.bytes(total)) between them (nested matches are counted once):\n"
         for match in matches.prefix(shown) {
-            out += "\(Format.bytes(match.sizeOnDisk))  \(index.path(of: match))\(coldSuffix(match))\n"
+            out += "\(Format.bytes(match.sizeOnDisk))  \(wirePath(match, index))\(coldSuffix(match))\n"
         }
         // Never let a cap read as "that was all of them".
         if matches.count > shown { out += "… \(matches.count - shown) more, all smaller.\n" }
@@ -293,7 +313,7 @@ final class MCPServer: @unchecked Sendable {
         let minBytes = try bytes(arguments, "min_size", default: 100 << 20)
         let matches = TreeQuery.aged(in: node, olderThanDays: days, minBytes: minBytes)
         guard !matches.isEmpty else {
-            return caveat(full: false) + "nothing under \(index.path(of: node)) is both untouched "
+            return caveat(full: false) + "nothing under \(wirePath(node, index)) is both untouched "
                 + "for \(text) and at least \(Format.bytes(minBytes))."
         }
         let total = matches.reduce(0) { $0 + $1.sizeOnDisk }
@@ -302,7 +322,7 @@ final class MCPServer: @unchecked Sendable {
             + "in total. Outermost cold folder only: everything inside one is at least as cold.\n"
         for match in matches.prefix(limit(arguments, default: 25)) {
             let age = TreeQuery.ageInDays(of: match) ?? 0
-            out += "\(Format.bytes(match.sizeOnDisk))  \(index.path(of: match))"
+            out += "\(Format.bytes(match.sizeOnDisk))  \(wirePath(match, index))"
                 + "  last write \(Int((age / 30.44).rounded())) months ago\n"
         }
         return out
@@ -311,7 +331,7 @@ final class MCPServer: @unchecked Sendable {
     private func explainTool(_ arguments: [String: Any], _ index: TreeQuery.Index) throws -> String {
         let node = try resolve(arguments, index)
         let path = index.path(of: node)
-        var out = caveat(full: false) + "\(path)\n"
+        var out = caveat(full: false) + "\(Self.printable(path))\n"
         out += "On disk: \(Format.bytes(node.sizeOnDisk))"
         if node.sizeApparent != node.sizeOnDisk { out += " · apparent \(Format.bytes(node.sizeApparent))" }
         out += " · \(Format.count(node.fileCount.load(ordering: .relaxed))) files"
@@ -350,11 +370,7 @@ final class MCPServer: @unchecked Sendable {
     }
 
     private func cleanupTool(_ index: TreeQuery.Index) -> String {
-        // The discovery walk takes seconds, so it runs once per server rather
-        // than per call — this tool is the only caller, and the disk does not
-        // change shape between two calls in one conversation.
-        if discoveredTargets == nil { discoveredTargets = CleanupDiscovery.all() }
-        let detected = CleanupEngine.detect(CleanupEngine.catalog() + (discoveredTargets ?? []))
+        let detected = CleanupEngine.detect(CleanupEngine.catalog() + discoveredTargets())
         guard !detected.isEmpty else {
             return caveat(full: false) + "no known cleanup target exists on this machine."
         }
@@ -366,19 +382,32 @@ final class MCPServer: @unchecked Sendable {
         for item in detected {
             let sizes = item.paths.compactMap { index.node(at: $0)?.sizeOnDisk }
             let measured = sizes.isEmpty ? "—" : Format.bytes(sizes.reduce(0, +))
-            let permanence = item.regenerable ? "" : " NOT REGENERABLE — this is state, not a cache."
+            let permanence = item.regenerable ? "" : " NOT REGENERABLE — some of it may exist nowhere else."
             out += "\(measured)  [\(item.id)] \(item.name) · \(item.category) — "
                 + "\(item.note)\(permanence)\n"
             // A discovered target can carry hundreds of paths; a token budget is
             // better spent on the count and a sample than on the full list.
             if item.paths.count > 6 {
                 out += "    \(item.paths.count) locations, e.g.\n"
-                for path in item.paths.prefix(3) { out += "    \(path)\n" }
+                for path in item.paths.prefix(3) { out += "    \(Self.printable(path))\n" }
             } else {
-                for path in item.paths { out += "    \(path)\n" }
+                for path in item.paths { out += "    \(Self.printable(path))\n" }
             }
         }
         return out
+    }
+
+    /// The walk runs under the lock: a second session asking meanwhile waits for
+    /// the answer instead of walking the same home folder beside the first.
+    private func discoveredTargets() -> [Cleanable] {
+        discoveryLock.lock()
+        defer { discoveryLock.unlock() }
+        if let discovered, abs(discovered.at.timeIntervalSinceNow) < Self.discoveryLifetime {
+            return discovered.targets
+        }
+        let targets = CleanupDiscovery.all()
+        discovered = (targets, Date())
+        return targets
     }
 
     // MARK: Map tools (connected mode only)
@@ -412,7 +441,10 @@ final class MCPServer: @unchecked Sendable {
     // MARK: Static surface
 
     static let protocolVersion = "2025-06-18"
-    static let serverVersion = "0.2.0"
+    /// The app's own version: what a bug report needs, and one number less to
+    /// forget at each release. Outside a bundle (`swift run`, tests) there is none.
+    static let serverVersion = Bundle.main
+        .object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
 
     static let instructions = """
     SpaceMatters exposes one filesystem scan, read-only. Call `overview` first — it \

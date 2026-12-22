@@ -44,14 +44,6 @@ enum JSONRPC {
         FileHandle.standardOutput.write(Data("\n".utf8))
     }
 
-    static func respond(id: Any, result: [String: Any]) {
-        send(["jsonrpc": "2.0", "id": id, "result": result])
-    }
-
-    static func fail(id: Any, code: Code, _ message: String) {
-        send(["jsonrpc": "2.0", "id": id, "error": ["code": code.rawValue, "message": message]])
-    }
-
     /// Parse one line. `nil` for a blank line or anything unparseable — a
     /// malformed line must not kill the loop, because the session behind it is
     /// still alive and its next message may be fine.
@@ -65,17 +57,30 @@ enum JSONRPC {
                        params: object["params"] as? [String: Any] ?? [:])
     }
 
+    /// The error owed to a line `parse` could make nothing of, or `nil` when
+    /// silence is right. Without it, a host whose request was cut or garbled
+    /// waits for an answer until its own timeout.
+    static func refusal(line: String) -> [String: Any]? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let value = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8), options: [.fragmentsAllowed])
+        guard let value else {
+            return ["jsonrpc": "2.0", "id": NSNull(),
+                    "error": ["code": Code.parseError.rawValue, "message": "not valid JSON"] as [String: Any]]
+        }
+        let object = value as? [String: Any]
+        // A response to something this server never asked: not a request at all.
+        if object?["result"] != nil || object?["error"] != nil { return nil }
+        return ["jsonrpc": "2.0", "id": object?["id"] ?? NSNull(),
+                "error": ["code": Code.invalidRequest.rawValue,
+                          "message": "not a JSON-RPC request"] as [String: Any]]
+    }
+
     /// Blocking read loop over stdin. Returns when the stream closes — which is
     /// how an MCP host says "session over".
-    static func serve(_ handle: (Request) -> Void) {
+    static func serve(_ answer: (String) -> [String: Any]?) {
         while let line = readLine(strippingNewline: true) {
-            guard let request = parse(line: line) else {
-                if !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    log("ignoring unparseable line")
-                }
-                continue
-            }
-            handle(request)
+            if let response = answer(line) { send(response) }
         }
     }
 }
