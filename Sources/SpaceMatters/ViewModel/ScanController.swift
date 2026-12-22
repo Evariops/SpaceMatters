@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import AppKit
+import CoreServices
 
 /// Bridges the background scanner to SwiftUI. Owns the scan lifecycle and
 /// publishes throttled snapshots: scalar stats and a monotonically increasing
@@ -29,6 +30,8 @@ final class ScanController {
     /// Bumped on every refresh so size-dependent views recompute.
     private(set) var version: UInt64 = 0
     private(set) var extRows: [ExtRow] = []
+    /// Only the heaviest types are kept; past that the list says so.
+    static let typeRowLimit = 250
 
     /// Exact vs attribution counting. Dedup happens at scan time, so flipping this
     /// re-scans the same target with the new semantics (host scans only; VM scans
@@ -131,9 +134,27 @@ final class ScanController {
     @ObservationIgnored private var treeEpoch: UInt64 = 0
     /// True while a `remove`/`invalidate` is suspended mid-flight. Structural
     /// operations are mutually exclusive — concurrent tree surgery would
-    /// subtract aggregates out from under each other. Mass-delete (⌘⌫) awaits
-    /// each removal sequentially, so this never turns it away.
+    /// subtract aggregates out from under each other.
     @ObservationIgnored private var structuralOpActive = false
+    /// Who waits for the operation in flight, first come first served. A
+    /// deletion the user confirmed must not fail because a silent re-scan
+    /// happens to be running.
+    @ObservationIgnored private var structuralOpWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Take the exclusive right to modify the tree, waiting for it if needed.
+    /// The tree may be another one by the time this returns: check the epoch.
+    private func acquireStructuralOp() async {
+        guard structuralOpActive else { structuralOpActive = true; return }
+        // Woken by `releaseStructuralOp`, which leaves the flag up: the right is
+        // handed over, so nobody can slip in between.
+        await withCheckedContinuation { structuralOpWaiters.append($0) }
+    }
+
+    private func releaseStructuralOp() {
+        if structuralOpWaiters.isEmpty { structuralOpActive = false }
+        else { structuralOpWaiters.removeFirst().resume() }
+    }
+
     /// True from Stop until the cancelled scanner's workers have actually
     /// exited. The cancel is cooperative — workers finish their current
     /// directory first — so until then they still mutate the tree and
@@ -144,6 +165,12 @@ final class ScanController {
     /// displays anymore.
     @ObservationIgnored private var activeSubScan: DirectoryScanner?
 
+    /// Whether the tree can be modified at all: a finished (or stopped) scan of
+    /// this Mac, with no scanner thread left on it.
+    private var canModifyTree: Bool {
+        isHostScan && root != nil && phase != .scanning && !drainingCancelledScan
+    }
+
     /// Keep an outgoing tree and its scanner alive until the workers have
     /// exited, then let both go on a background thread. Workers propagate sizes
     /// up `unowned` parent chains, so freeing the old tree from under them
@@ -153,6 +180,12 @@ final class ScanController {
         guard scanner != nil || root != nil else { return }
         Task.detached(priority: .utility) {
             if let ds = scanner as? DirectoryScanner { ds.waitUntilFinished() }
+            // A list row or a pending confirmation can outlive the tree: its
+            // node must know it, or the first step up would trap.
+            root?.detachSubtree()
+            // …and a climb that began on the main actor before that must end
+            // before the ancestors go.
+            await MainActor.run {}
             withExtendedLifetime(root) {}
             withExtendedLifetime(scanner) {}
         }
@@ -204,6 +237,30 @@ final class ScanController {
     private(set) var watchRootChanged = false
     @ObservationIgnored private var watcher: FSWatcher?
     @ObservationIgnored private var watchPaths: [String] = []
+    /// Where the event history stood when the scan started. The watcher picks up
+    /// from there: a folder that changed after a worker had read it, but before
+    /// the scan ended, is wrong on the map and will not necessarily change again.
+    @ObservationIgnored private var scanStartEventID: FSEventStreamEventId?
+    /// How far the changes made *during* the scan have been folded in. Until
+    /// they are, free space can't be compared with what the tree absorbed: part
+    /// of it the scan has seen, part of it not, and nothing tells which.
+    private enum ScanReplay { case none, delivering, applying }
+    @ObservationIgnored private var scanReplay = ScanReplay.none
+    /// Re-stats in a row that couldn't read a folder to the end, by path.
+    @ObservationIgnored private var partialReads: [String: Int] = [:]
+    /// After that many the folder keeps its dirty dot but is only read again
+    /// when something happens to it, or on Refresh: a disk that keeps failing
+    /// must not be polled for ever.
+    private static let maxPartialReads = 3
+
+    /// The directory listing behind the re-stats — a variable so that tests can
+    /// make a read fail half-way, which no real folder does on demand.
+    typealias DirectoryReader = @Sendable (
+        _ fd: Int32, _ buffer: UnsafeMutableRawPointer, _ size: Int, _ hardlinkAware: Bool, _ body: (BulkEntry) -> Void
+    ) -> Int
+    @ObservationIgnored var directoryReader: DirectoryReader = { fd, buffer, size, hardlinkAware, body in
+        enumerateDirectory(fd: fd, buffer: buffer, bufferSize: size, hardlinkAware: hardlinkAware, body)
+    }
 
     // SPEC-11 §3.3 knobs — instance-level so tests can tighten them.
     /// A run of at least this many dirty directories under one ancestor is
@@ -243,9 +300,10 @@ final class ScanController {
     /// The File-types panel absorbed a delta without its old per-extension
     /// table — it drifts by that delta until the next full Rescan.
     private(set) var typesDrifted = false
-    /// Exact counting mode: a reconciled directory contained hardlinked files.
-    /// Their dedup can't be re-verified incrementally (the scan's inode set is
-    /// gone) — sizes were attributed locally; Rescan re-syncs.
+    /// Exact counting mode: part of the tree holding hardlinked files was
+    /// re-read or removed on its own. Their dedup can't be re-verified
+    /// incrementally (the scan's inode set is gone) — sizes were attributed
+    /// locally; Rescan re-syncs.
     private(set) var exactDrifted = false
 
     /// Physical bytes the tree has absorbed since the statfs baseline — the
@@ -331,13 +389,24 @@ final class ScanController {
         }
     }
 
-    /// Remembered for Rescan (so a multi-disk scan rescans the same disks).
-    private(set) var lastVolumes: [Volume] = []
-    @ObservationIgnored private var lastVM: (machine: VMMachine, scope: VMScope)?
+    /// What was asked for, whole: the one thing Rescan needs. `rootPath` is a
+    /// label — for an SSH scan it even names a path on another machine.
+    private enum ScanTarget {
+        case folder(URL)
+        case volumes([Volume])
+        case vm(VMMachine, VMScope)
+        case remote(SSHTarget)
+    }
+    private var scanTarget: ScanTarget?
+
+    /// The disks of the current scan, when it is a scan of whole disks.
+    var lastVolumes: [Volume] {
+        if case .volumes(let volumes) = scanTarget { return volumes }
+        return []
+    }
 
     func scan(url: URL) {
-        lastVolumes = []
-        lastVM = nil
+        scanTarget = .folder(url)
         let node = FSNode(name: url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent, parent: nil)
         begin(root: node, seeds: [.init(path: url.path, node: node)], displayPath: url.path)
     }
@@ -346,8 +415,7 @@ final class ScanController {
     /// disks hang under a virtual root that aggregates their totals.
     func scan(volumes: [Volume]) {
         guard !volumes.isEmpty else { return }
-        lastVolumes = volumes
-        lastVM = nil
+        scanTarget = .volumes(volumes)
 
         if volumes.count == 1 {
             let v = volumes[0]
@@ -388,27 +456,42 @@ final class ScanController {
             phase = .failed
             return
         }
-        lastVolumes = []
-        lastVM = (machine, scope)
-        let cmd = VMProbe.scanCommand(machine: machine, scope: scope)
-        let label = scope == .full ? "VM" : "Containers"
-        let node = FSNode(name: "\(machine.runtime.rawValue) — \(label)", parent: nil)
-        let scanner = CommandScanner(
-            root: node, rootPath: cmd.rootPath, executable: cmd.executable, arguments: cmd.arguments,
-            source: .vm("\(machine.runtime.rawValue) — \(label)"))
-        startBackend(
-            root: node,
-            scanner: scanner,
-            displayPath: cmd.rootPath,
-            isHost: false,
-            nodePaths: [ObjectIdentifier(node): cmd.rootPath]
-        )
+        // Same machine, same scope: a rescan, which keeps the verdicts — and
+        // they are only kept while the path doesn't change, not even for the
+        // moment it takes to find it again.
+        var knownPath = ""
+        if case .vm(let previous, let previousScope) = scanTarget,
+           previous.id == machine.id, previousScope == scope { knownPath = rootPath }
+        scanTarget = .vm(machine, scope)
+        let name = "\(machine.runtime.rawValue) — \(scope == .full ? "VM" : "Containers")"
+        startBackend(root: FSNode(name: name, parent: nil), scanner: PendingScan(source: .vm(name)),
+                     displayPath: knownPath, isHost: false, nodePaths: [:])
+        let epoch = treeEpoch
+        Task { @MainActor in
+            // Asks the runtime where it stores containers: seconds on a busy VM,
+            // and up to a timeout on a stuck one.
+            let cmd = await Task.detached(priority: .userInitiated) {
+                VMProbe.scanCommand(machine: machine, scope: scope)
+            }.value
+            // Home, Stop or another scan in the meantime.
+            guard epoch == self.treeEpoch, self.phase == .scanning else { return }
+            let node = FSNode(name: name, parent: nil)
+            let scanner = CommandScanner(
+                root: node, rootPath: cmd.rootPath, executable: cmd.executable, arguments: cmd.arguments,
+                source: .vm(name))
+            self.startBackend(
+                root: node,
+                scanner: scanner,
+                displayPath: cmd.rootPath,
+                isHost: false,
+                nodePaths: [ObjectIdentifier(node): cmd.rootPath]
+            )
+        }
     }
 
     /// Scan an arbitrary host over SSH (streamed `find`, read-only) — SPEC-06.
     func scanRemote(_ target: SSHTarget) {
-        lastVolumes = []
-        lastVM = nil
+        scanTarget = .remote(target)
         let cmd = target.command()
         let node = FSNode(name: target.host.isEmpty ? "Remote" : target.host, parent: nil)
         let scanner = CommandScanner(
@@ -468,10 +551,11 @@ final class ScanController {
 
         sortCache.removeAll()
         fileCache.removeAll()
-        layoutCache = TreemapLayout.Cache() // its entries retain old-tree nodes
         self.nodePaths = nodePaths
+        self.seedBases = Self.seedBases(root: root, nodePaths: nodePaths, isHost: isHost)
         stopWatching()
         self.watchPaths = isHost ? Array(nodePaths.values) : []
+        self.scanStartEventID = isHost ? FSWatcher.currentEventID() : nil
         self.scanDate = nil
 
         totalLogical = 0; totalPhysical = 0; fileCount = 0; dirCount = 0; errorCount = 0
@@ -504,10 +588,13 @@ final class ScanController {
     }
 
     func rescan() {
-        if let lastVM { scanVM(machine: lastVM.machine, scope: lastVM.scope); return }
-        if !lastVolumes.isEmpty { scan(volumes: lastVolumes); return }
-        guard !rootPath.isEmpty else { return }
-        scan(url: URL(fileURLWithPath: rootPath))
+        switch scanTarget {
+        case .folder(let url): scan(url: url)
+        case .volumes(let volumes): scan(volumes: volumes)
+        case .vm(let machine, let scope): scanVM(machine: machine, scope: scope)
+        case .remote(let target): scanRemote(target)
+        case nil: break
+        }
     }
 
     /// Discard the current scan and return to the disk-selection splash.
@@ -533,8 +620,7 @@ final class ScanController {
         expanded = []
         rootPath = ""
         rootName = ""
-        lastVolumes = []
-        lastVM = nil
+        scanTarget = nil
         isHostScan = true
         failureMessage = nil
         phase = .idle
@@ -542,7 +628,7 @@ final class ScanController {
         totalLogical = 0; totalPhysical = 0; fileCount = 0; dirCount = 0; errorCount = 0
         filesPerSecond = 0; elapsed = 0; extRows = []
         sortCache.removeAll(); fileCache.removeAll(); nodePaths.removeAll()
-        layoutCache = TreemapLayout.Cache() // don't retain the whole old tree on the splash
+        seedBases = [] // don't retain the whole old tree on the splash
         drainingCancelledScan = false
         releaseAfterDrain(scanner: oldScanner, root: oldRoot)
         bump()
@@ -558,8 +644,11 @@ final class ScanController {
         let physical: Int64
         /// UF_COMPRESSED was set — with the two sizes, enough to classify.
         let compressed: Bool
+        /// The content was left in the cloud (`FSAttr.sfDataless`): a gap
+        /// between the sizes that is no hole.
+        var dataless = false
 
-        var sparseExcess: Int64 { compressed ? 0 : max(0, logical - physical) }
+        var sparseExcess: Int64 { compressed || dataless ? 0 : max(0, logical - physical) }
         var compressedExcess: Int64 { compressed ? max(0, logical - physical) : 0 }
         /// Non-nil when this file's declared length dwarfs its footprint — the
         /// 512 GiB sparse snapshot that occupies 75 MiB.
@@ -611,15 +700,11 @@ final class ScanController {
     /// Resolved paths for seed (root/volume) nodes, so any node's full path can be
     /// rebuilt on demand without storing a path on every node.
     @ObservationIgnored private var nodePaths: [ObjectIdentifier: String] = [:]
-    /// Size-independent treemap structure (per-node sorted children/weights). Lives
-    /// here, with the other model caches, so a window resize reuses it and only the
-    /// rect placement reruns per frame. Invalidated on `version` inside.
-    @ObservationIgnored private var layoutCache = TreemapLayout.Cache()
+    /// The way back: every spelling a seed's path has, as given and with its
+    /// symlinks resolved.
+    @ObservationIgnored private var seedBases: [(node: FSNode, path: String)] = []
 
     private static let maxFilesPerFolder = 2000
-    /// Above this subtree file count, a targeted refresh skips the (single-
-    /// threaded) old-extensions disk walk — see `invalidate(subtree:)`.
-    private static let extReconcileMaxFiles: Int64 = 100_000
 
     func isExpanded(_ node: FSNode) -> Bool { expanded.contains(node) }
 
@@ -656,18 +741,6 @@ final class ScanController {
         }
     }
 
-    /// Squarified treemap layout for `root` at `rect`. The size-independent
-    /// structure (per-node sorted children + weights) is memoised across calls and
-    /// reused on resize — only the rect placement reruns per frame. Same output as
-    /// a fresh `TreemapLayout.compute`; the cache tracks the tree via `version`,
-    /// like `sortCache`/`fileCache`.
-    func treemapLayout(root: FSNode, rect: CGRect, rootFiles: [FileTileInfo]?,
-                       needsRegions: Bool = true) -> TreemapLayout.Result {
-        layoutCache.invalidate(version: version, root: root)
-        return TreemapLayout.compute(root: root, rect: rect, rootFiles: rootFiles,
-                                     cache: layoutCache, needsRegions: needsRegions)
-    }
-
     /// Children sorted by on-disk size, cached after the scan so repeated
     /// outline rebuilds are O(1) lookups, not sorts.
     func sortedChildren(_ node: FSNode) -> [FSNode] {
@@ -697,24 +770,28 @@ final class ScanController {
         // Cache miss: enumerate off the main actor — a 100k-file folder or a slow
         // network volume must not beach-ball the UI — and repaint when it lands.
         // Callers get an empty placeholder for the frame or two it takes.
-        guard count > 0, let dirPath = path(for: node) else {
+        guard count > 0 else {
             fileCache[key] = FileListing(count: count, items: [])
             return []
         }
+        guard let dirPath = path(for: node) else { return [] } // no longer in the tree
         guard !fileListingsInFlight.contains(key) else { return [] }
         fileListingsInFlight.insert(key)
         let epoch = treeEpoch
         Task { @MainActor in
             var items = await Task.detached(priority: .userInitiated) {
-                Self.enumerateFiles(dirPath: dirPath)
+                DatalessPolicy.withoutDownloading { Self.enumerateFiles(dirPath: dirPath) }
             }.value
             self.fileListingsInFlight.remove(key)
-            guard epoch == self.treeEpoch else { return }
+            guard epoch == self.treeEpoch, !node.isDetached else { return }
+            // The folder changed while it was being listed: these items describe
+            // neither state. The repaint asks again.
+            guard node.directFileCount == count else { self.bump(); return }
             items.sort { $0.physical > $1.physical }
             if items.count > Self.maxFilesPerFolder {
                 items.removeLast(items.count - Self.maxFilesPerFolder)
             }
-            self.fileCache[key] = FileListing(count: node.directFileCount, items: items)
+            self.fileCache[key] = FileListing(count: count, items: items)
             self.bump()
         }
         return []
@@ -731,7 +808,7 @@ final class ScanController {
             guard !entry.isDirectory else { return }
             let name = String(decoding: UnsafeRawBufferPointer(start: entry.name, count: entry.nameLength), as: UTF8.self)
             items.append(FileItem(name: name, logical: entry.logicalSize, physical: entry.physicalSize,
-                                  compressed: entry.isCompressed))
+                                  compressed: entry.isCompressed, dataless: entry.isDataless))
         }
         buf.deallocate()
         close(fd)
@@ -802,8 +879,7 @@ final class ScanController {
     /// the caller reports that rather than annotating nothing silently.
     @discardableResult
     func annotate(path: String, verdict: Verdict, reason: String) -> String? {
-        guard let node = nearestNode(toPath: path), let resolved = self.path(for: node),
-              resolved == Self.canonical(path) || resolved == path else { return nil }
+        guard let node = node(at: path), let resolved = self.path(for: node) else { return nil }
         let wasEmpty = verdictPaths.isEmpty
         verdictPaths[resolved] = VerdictNote(verdict: verdict, reason: reason)
         rebindVerdicts()
@@ -916,7 +992,8 @@ final class ScanController {
     /// nearest seed. Used to re-bind navigation state after `invalidate` rebuilds
     /// a subtree's nodes as fresh objects (their identities change, paths don't).
     func node(at target: String) -> FSNode? {
-        resolveNode(toPath: target, lenient: false)
+        guard let hit = resolveNode(toPath: target), hit.exact else { return nil }
+        return hit.node
     }
 
     /// Deepest *existing* directory node on `target`'s path — the node to mark
@@ -924,37 +1001,50 @@ final class ScanController {
     /// it returns the last matching ancestor instead of `nil` when the tail isn't
     /// in the tree (e.g. a change in a file, or in a folder created since the scan).
     func nearestNode(toPath target: String) -> FSNode? {
-        resolveNode(toPath: target, lenient: true)
+        resolveNode(toPath: target)?.node
     }
 
-    /// Symlink-tolerant path→node resolution. Both the target and the seed bases
-    /// are canonicalized, because FSEvents reports *resolved* paths (e.g.
-    /// `/private/var/…`) that wouldn't otherwise match a seed picked as `/var/…`.
-    private func resolveNode(toPath target: String, lenient: Bool) -> FSNode? {
-        guard let root else { return nil }
-        let t = Self.canonical(target)
-        var seeds: [(FSNode, String)] = []
-        for n in [root] + root.children {
-            if let base = nodePaths[ObjectIdentifier(n)] { seeds.append((n, Self.canonical(base))) }
-        }
-        let match = seeds
-            .filter { t == $0.1 || t.hasPrefix($0.1 == "/" ? "/" : $0.1 + "/") }
-            .max { $0.1.count < $1.1.count }
-        guard let (seedNode, base) = match else { return nil }
-        if t == base { return seedNode }
-        let rel = t.dropFirst(base == "/" ? 1 : base.count + 1)
-        var cur = seedNode
-        for comp in rel.split(separator: "/") {
-            guard let child = cur.children.first(where: { $0.name == String(comp) }) else {
-                return lenient ? cur : nil
-            }
-            cur = child
-        }
-        return cur
+    /// The node whose path *is* `path`, spelled as the tree spells it. No
+    /// symlink is followed: for a deletion, or a re-scan decided earlier, a
+    /// folder since replaced by a link must not lead to the link's target.
+    private func node(atTreePath path: String) -> FSNode? {
+        guard let hit = descend(to: path), hit.exact, self.path(for: hit.node) == path else { return nil }
+        return hit.node
     }
 
-    private static func canonical(_ path: String) -> String {
-        URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    /// Symlink-tolerant path→node resolution: FSEvents reports *resolved* paths
+    /// (e.g. `/private/var/…`) that wouldn't otherwise match a seed picked as
+    /// `/var/…`, and people type `/var/log` for what a scan of `/` holds under
+    /// `/private`. The path as given goes first: it is nearly always the tree's
+    /// own spelling, and costs no system call.
+    private func resolveNode(toPath target: String) -> (node: FSNode, exact: Bool)? {
+        let hit = descend(to: target)
+        // Paths of a VM or an SSH host mean nothing to this Mac's symlinks.
+        if hit?.exact == true || !isHostScan { return hit }
+        let canonical = TreeQuery.canonicalPath(target)
+        return canonical == target ? hit : descend(to: canonical)
+    }
+
+    private func descend(to target: String) -> (node: FSNode, exact: Bool)? {
+        let seed = seedBases
+            .filter { TreeQuery.covers($0.path, target) }
+            .max { $0.path.count < $1.path.count }
+        guard let seed else { return nil }
+        return TreeQuery.descend(from: seed.node, at: seed.path, to: target)
+    }
+
+    private static func seedBases(
+        root: FSNode, nodePaths: [ObjectIdentifier: String], isHost: Bool
+    ) -> [(node: FSNode, path: String)] {
+        var bases: [(node: FSNode, path: String)] = []
+        for node in [root] + root.children {
+            guard let path = nodePaths[ObjectIdentifier(node)] else { continue }
+            bases.append((node, path))
+            guard isHost else { continue }
+            let canonical = TreeQuery.canonicalPath(path)
+            if canonical != path { bases.append((node, canonical)) }
+        }
+        return bases
     }
 
     /// Visible outline rows (root + descendants of expanded nodes), with each
@@ -1028,9 +1118,7 @@ final class ScanController {
             // Merge folders + files by size, biggest first.
             var di = 0, fi = 0
             while di < kids.count || fi < files.count {
-                let dSize = di < kids.count ? kids[di].sizeOnDisk : -1
-                let fSize = fi < files.count ? files[fi].physical : -1
-                if dSize >= fSize {
+                if fi >= files.count || (di < kids.count && kids[di].sizeOnDisk >= files[fi].physical) {
                     walk(kids[di], depth: depth + 1, siblingMax: childMax)
                     di += 1
                 } else {
@@ -1088,23 +1176,162 @@ final class ScanController {
     private(set) var deletingRows: Set<RowID> = []
     func isDeleting(_ id: RowID) -> Bool { deletingRows.contains(id) }
 
+    /// What a confirmation was asked about, by path: the tree may be reconciled
+    /// while the dialog is open.
+    struct DeletionTarget: Equatable, Sendable {
+        let path: String
+        let name: String
+        let isDirectory: Bool
+        let bytes: Int64
+    }
+
+    /// How a deletion ended. The text is a sentence to show as it is.
+    enum RemovalOutcome: Equatable, Sendable {
+        case removed
+        /// Nothing was touched.
+        case refused(String)
+        case failed(String)
+    }
+
+    /// Where a deletion was asked for, as the journal records it.
+    enum DeletionOrigin: String, Sendable { case window, terminal }
+
+    /// Where deletions are recorded. Tests replace it: the real one is the
+    /// user's log.
+    @ObservationIgnored var journal: (CleanupJournal.Entry) -> Void = { CleanupJournal.append($0) }
+
+    /// `nil` when there is nothing to delete behind the row: the root of the
+    /// scan, a disk of a multi-disk scan, a folder of another machine, or one
+    /// that is no longer in the tree.
+    func deletionTarget(directory: FSNode) -> DeletionTarget? {
+        guard isHostScan, !isScanRoot(directory), let path = path(for: directory) else { return nil }
+        return DeletionTarget(path: path, name: directory.name, isDirectory: true, bytes: directory.sizeOnDisk)
+    }
+
+    func deletionTarget(file: FileItem, parent: FSNode) -> DeletionTarget? {
+        guard isHostScan, let path = path(forFile: file, parent: parent) else { return nil }
+        return DeletionTarget(path: path, name: file.name, isDirectory: false, bytes: file.physical)
+    }
+
+    func deletionTarget(for row: OutlineRow) -> DeletionTarget? {
+        switch row.kind {
+        case .directory(let node): return deletionTarget(directory: node)
+        case .file(let file, let parent): return deletionTarget(file: file, parent: parent)
+        }
+    }
+
+    private func isScanRoot(_ node: FSNode) -> Bool {
+        node === root || nodePaths[ObjectIdentifier(node)] != nil
+    }
+
+    /// Trash or delete what the user confirmed. Waits for a refresh in progress
+    /// instead of failing because of it, then looks the item up again: what was
+    /// confirmed is a path, and only that path, still holding the same kind of
+    /// thing, is touched. Recorded in the journal before and after.
+    func remove(_ target: DeletionTarget, permanently: Bool,
+                origin: DeletionOrigin = .window) async -> RemovalOutcome {
+        let name = "“\(target.name)”"
+        guard isHostScan else { return .refused("\(name) is on another machine: this scan is read-only.") }
+        let epoch = treeEpoch
+        // Dimmed from now on: the wait is part of the deletion.
+        let row = rowID(of: target)
+        if let row { deletingRows.insert(row) }
+        defer { if let row { deletingRows.remove(row) } }
+
+        await acquireStructuralOp()
+        defer { releaseStructuralOp() }
+        guard epoch == treeEpoch, root != nil else { return .refused(Self.interrupted(target.name)) }
+        guard canModifyTree else {
+            return .refused("\(name) can't be deleted before the scan has stopped. Try again in a moment.")
+        }
+        let folder = target.isDirectory
+            ? node(atTreePath: target.path).flatMap { isScanRoot($0) ? nil : $0 }
+            : node(atTreePath: Self.parentPath(of: target.path))
+        guard let folder else {
+            return .refused("\(name) is no longer in the scan: it was moved or deleted in the meantime.")
+        }
+        guard let kind = Self.kindOnDisk(target.path) else {
+            return .refused("\(name) is no longer on the disk: it was moved or deleted in the meantime.")
+        }
+        guard kind.isDirectory == target.isDirectory else {
+            return .refused("\(name) is no longer a \(target.isDirectory ? "folder" : "file"): "
+                + "something else took its place, and nothing was deleted.")
+        }
+
+        var entry = CleanupJournal.Entry(
+            targetID: "\(origin.rawValue)-\(permanently ? "delete" : "trash")",
+            engine: permanently ? "unlink" : "trash", paths: [target.path], bytesBefore: target.bytes)
+        let started = entry.started
+        let outcome: RemovalOutcome
+        if target.isDirectory {
+            outcome = await removeDirectory(folder, permanently: permanently) { journal(started) }
+        } else {
+            let file = FileItem(name: target.name, logical: target.bytes, physical: target.bytes, compressed: false)
+            outcome = await removeFile(file, parent: folder, permanently: permanently) { journal(started) }
+        }
+        switch outcome {
+        case .refused: return outcome // before the disk was touched: nothing to record
+        case .removed: entry.removed = 1
+        case .failed(let reason):
+            entry.failed = 1
+            entry.diagnostic = reason
+            // A folder can have been deleted in part, and was read again if so.
+            entry.bytesAfter = target.isDirectory && permanently && epoch == treeEpoch
+                ? (node(atTreePath: target.path)?.sizeOnDisk ?? 0)
+                : entry.bytesBefore
+        }
+        entry.timestamp = .init()
+        journal(entry)
+        return outcome
+    }
+
+    private func rowID(of target: DeletionTarget) -> RowID? {
+        if target.isDirectory { return node(atTreePath: target.path).map { .dir(ObjectIdentifier($0)) } }
+        return node(atTreePath: Self.parentPath(of: target.path)).map { .file(ObjectIdentifier($0), target.name) }
+    }
+
+    private static func parentPath(of path: String) -> String {
+        guard let slash = path.utf8.lastIndex(of: UInt8(ascii: "/")), slash != path.startIndex else { return "/" }
+        return String(path[..<slash])
+    }
+
+    private static func interrupted(_ name: String) -> String {
+        "The scan was closed or restarted before “\(name)” could be deleted. Nothing was deleted."
+    }
+
+    /// What is at `path` right now, links not followed. `nil` when nothing is.
+    nonisolated private static func kindOnDisk(_ path: String) -> (isDirectory: Bool, links: Int)? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        return (st.st_mode & S_IFMT == S_IFDIR, Int(st.st_nlink))
+    }
+
     /// Trash or delete a directory. The disk I/O runs off the main thread (a big
     /// `node_modules` no longer beach-balls the UI); the tree/aggregate updates
     /// are applied back on the main actor once it succeeds.
     ///
     /// Refuses on non-host scans — the node's path is a *remote* path, and
     /// FileManager would hit whatever sits at that same path on the local disk —
-    /// and mid-scan (J4.4: the scanner's thread pool is still mutating these
-    /// nodes; totals would corrupt). The UI disables these cases, but the model
-    /// must not rely on every entry point remembering to.
+    /// mid-scan (J4.4: the scanner's thread pool is still mutating these nodes;
+    /// totals would corrupt), while another deletion runs, and for a node that is
+    /// no longer in the tree — before or after waiting for a refresh in progress.
+    /// The UI disables these cases, but the model must not rely on every entry
+    /// point remembering to. Interfaces call `remove(_:permanently:origin:)`,
+    /// which queues, checks and records.
     @discardableResult
     func remove(directory node: FSNode, permanently: Bool) async -> Bool {
-        // `root != nil` must come before any dereference of `node` — a task
-        // scheduled just before Home could otherwise walk a freed parent chain.
-        guard isHostScan, phase != .scanning, !drainingCancelledScan, !structuralOpActive,
-              root != nil, node.parent != nil, let path = path(for: node) else { return false }
-        structuralOpActive = true
-        defer { structuralOpActive = false }
+        guard deletingRows.isEmpty else { return false }
+        await acquireStructuralOp()
+        defer { releaseStructuralOp() }
+        return await removeDirectory(node, permanently: permanently) == .removed
+    }
+
+    /// `remove(directory:)`, for a caller that holds the structural operation.
+    private func removeDirectory(_ node: FSNode, permanently: Bool,
+                                 willTouchDisk: () -> Void = {}) async -> RemovalOutcome {
+        guard canModifyTree, let parent = node.parent, !isScanRoot(node), let path = path(for: node) else {
+            return .refused("“\(node.name)” is not a folder this scan can delete.")
+        }
         // Hold the ancestors strongly and re-check the epoch after every
         // suspension: a Rescan/Home while we're off-actor must neither free the
         // chain we walk on resume nor let us mutate the tree that replaced ours.
@@ -1118,49 +1345,58 @@ final class ScanController {
         // A6: capture the subtree's per-extension breakdown *before* deleting it
         // (off the main thread) so the File-types panel can be corrected after.
         // Not stored per node, so it must be re-enumerated from disk while it exists.
-        let extDelta: [ExtKey: ExtStat] = await Task.detached(priority: .userInitiated) {
-            DirectoryScanner.subtreeExtensions(path: path)
+        let exact = countingMode == .exact
+        let content = await Task.detached(priority: .userInitiated) {
+            DirectoryScanner.subtreeExtensions(path: path, hardlinkAware: exact)
         }.value
-        guard epoch == treeEpoch else { return false }
+        guard epoch == treeEpoch else { return .refused(Self.interrupted(node.name)) }
 
-        guard await Self.diskRemove(path: path, permanently: permanently) else { return false }
+        willTouchDisk()
+        if let reason = await Self.diskRemove(path: path, permanently: permanently) {
+            guard epoch == treeEpoch else { return .failed(reason) }
+            // A permanent deletion stops at the first item it can't delete, with
+            // part of the folder already gone: only the disk knows which.
+            if Self.kindOnDisk(path) == nil { _ = await restatContents(of: parent) }
+            else if permanently { _ = await rescanSubtree(node) }
+            return .failed(reason)
+        }
         // Disk removal happened, but the tree it belonged to is gone — the
         // replacement scan observes the deletion by itself.
-        guard epoch == treeEpoch else { return true }
+        guard epoch == treeEpoch else { return .removed }
+        let booked = node.subtreeTotals
         applyDirectoryRemoval(node)
-        if !extDelta.isEmpty {
-            scanner?.subtractExtensions(extDelta)
-            extRows = scanner?.snapshotExtensions(limit: 250) ?? extRows
+        // The other names of these files may be elsewhere in the scan, and the
+        // blocks still in use through them.
+        if content.sawHardlinks { exactDrifted = true }
+        // What was in there is not what the scan had counted: the table is off by
+        // the difference.
+        var found = ExtStat()
+        for stat in content.table.values { found.merge(stat) }
+        if found != ExtStat(logical: booked.logical, physical: booked.physical, count: booked.count) {
+            typesDrifted = true
         }
-        return true
+        if !content.table.isEmpty {
+            scanner?.subtractExtensions(content.table)
+            extRows = scanner?.snapshotExtensions(limit: Self.typeRowLimit) ?? extRows
+        }
+        return .removed
     }
 
+    /// Take a directory that is gone from disk out of the tree.
     private func applyDirectoryRemoval(_ node: FSNode) {
-        let logical = node.aggLogical.load(ordering: .relaxed)
-        let physical = node.aggPhysical.load(ordering: .relaxed)
-        let count = node.fileCount.load(ordering: .relaxed)
-        let sparseE = node.aggSparseExcess.load(ordering: .relaxed)
-        let compressedE = node.aggCompressedExcess.load(ordering: .relaxed)
-        var p = node.parent
-        while let a = p {
-            a.aggLogical.wrappingAdd(-logical, ordering: .relaxed)
-            a.aggPhysical.wrappingAdd(-physical, ordering: .relaxed)
-            a.fileCount.wrappingAdd(-count, ordering: .relaxed)
-            if sparseE != 0 { a.aggSparseExcess.wrappingAdd(-sparseE, ordering: .relaxed) }
-            if compressedE != 0 { a.aggCompressedExcess.wrappingAdd(-compressedE, ordering: .relaxed) }
-            p = a.parent
-        }
-        noteAppliedPhysical(-physical)
+        guard let survivor = node.parent else { return }
+        let booked = node.subtreeTotals
+        survivor.propagate(-booked)
+        noteAppliedPhysical(-booked.physical)
 
         // Lift any navigation state that points into the subtree we're about to
         // free onto the surviving parent, and drop expanded/reveal references to
         // it. Must run *before* detaching, while the parent chain is intact — this
         // is what prevents the use-after-free through dangling `parent` pointers.
-        let survivor = node.parent
         if let z = zoomRoot, z === node || Self.isDescendant(z, of: node) { zoomRoot = survivor }
         if let s = selection, s === node || Self.isDescendant(s, of: node) {
             selection = survivor
-            selectedRowID = survivor.map { .dir(ObjectIdentifier($0)) }
+            selectedRowID = .dir(ObjectIdentifier(survivor))
         }
         // Collapse the list selection onto the surviving primary row: any freed
         // rows must not linger in `selectedRowIDs` (they'd point at detached nodes).
@@ -1168,18 +1404,30 @@ final class ScanController {
         if let r = revealTarget, r === node || Self.isDescendant(r, of: node) { revealTarget = nil }
         expanded = expanded.filter { $0 !== node && !Self.isDescendant($0, of: node) }
 
-        // Keep the "folders" stat honest (A7): drop the whole deleted subtree.
-        dirCount = max(0, dirCount - Self.subtreeDirCount(node))
+        // Keep the "folders" stat honest (A7): drop the whole deleted subtree —
+        // and what couldn't be read in there is no longer missing from the total.
+        let gone = Self.census(of: node)
+        dirCount = max(0, dirCount - gone.folders)
+        errorCount = max(0, errorCount - gone.unreadable)
+        if let path = path(for: node) { pruneExtSnapshots(under: path) }
 
-        node.parent?.removeChild(node)
+        survivor.removeChild(node)
+        survivor.settleNewestMTime()
+        node.detachSubtree()
         sortCache.removeAll(); fileCache.removeAll()
         refreshTotals()
         bump()
     }
 
-    private static func subtreeDirCount(_ node: FSNode) -> Int64 {
-        var total: Int64 = node.isDirectory ? 1 : 0
-        for child in node.children { total += subtreeDirCount(child) }
+    /// How many folders a subtree holds, itself included, and how many of them
+    /// could not be opened.
+    private static func census(of node: FSNode) -> (folders: Int64, unreadable: Int64) {
+        var total: (folders: Int64, unreadable: Int64) = (node.isDirectory ? 1 : 0, node.isUnreadable ? 1 : 0)
+        for child in node.children {
+            let below = census(of: child)
+            total.folders += below.folders
+            total.unreadable += below.unreadable
+        }
         return total
     }
 
@@ -1196,53 +1444,48 @@ final class ScanController {
     /// Same safety guards as `remove(directory:)`.
     @discardableResult
     func remove(file: FileItem, parent: FSNode, permanently: Bool) async -> Bool {
-        guard isHostScan, phase != .scanning, !drainingCancelledScan, !structuralOpActive,
-              root != nil, let path = path(forFile: file, parent: parent) else { return false }
-        structuralOpActive = true
-        defer { structuralOpActive = false }
+        guard deletingRows.isEmpty else { return false }
+        await acquireStructuralOp()
+        defer { releaseStructuralOp() }
+        return await removeFile(file, parent: parent, permanently: permanently) == .removed
+    }
+
+    /// `remove(file:parent:)`, for a caller that holds the structural operation.
+    private func removeFile(_ file: FileItem, parent: FSNode, permanently: Bool,
+                            willTouchDisk: () -> Void = {}) async -> RemovalOutcome {
+        guard canModifyTree, let path = path(forFile: file, parent: parent) else {
+            return .refused("“\(file.name)” is not a file this scan can delete.")
+        }
         let epoch = treeEpoch
         let ancestors = Self.retainedAncestors(of: parent)
         defer { withExtendedLifetime(ancestors) {} }
         let rowID = RowID.file(ObjectIdentifier(parent), file.name)
         deletingRows.insert(rowID)
         defer { deletingRows.remove(rowID) }
-        guard await Self.diskRemove(path: path, permanently: permanently) else { return false }
-        guard epoch == treeEpoch else { return true } // deleted on disk; tree is gone
 
-        parent.adjustDirectFiles(logical: -file.logical, physical: -file.physical, count: -1,
-                                 sparseExcess: -file.sparseExcess, compressedExcess: -file.compressedExcess)
-        var p: FSNode? = parent
-        while let a = p {
-            a.aggLogical.wrappingAdd(-file.logical, ordering: .relaxed)
-            a.aggPhysical.wrappingAdd(-file.physical, ordering: .relaxed)
-            a.fileCount.wrappingAdd(-1, ordering: .relaxed)
-            if file.sparseExcess != 0 { a.aggSparseExcess.wrappingAdd(-file.sparseExcess, ordering: .relaxed) }
-            if file.compressedExcess != 0 { a.aggCompressedExcess.wrappingAdd(-file.compressedExcess, ordering: .relaxed) }
-            p = a.parent
-        }
-        noteAppliedPhysical(-file.physical)
-        // A6 (single file): drop this file's bytes from the File-types table too.
-        var d = ExtStat()
-        d.add(logical: file.logical, physical: file.physical)
-        scanner?.subtractExtensions([ExtKey(fileName: file.name): d])
-        extRows = scanner?.snapshotExtensions(limit: 250) ?? extRows
-
-        fileCache[ObjectIdentifier(parent)] = nil // re-enumerate fresh next time
-        sortCache.removeAll()
-        refreshTotals()
-        bump()
-        return true
+        // The blocks of a file with several names stay in use through the others.
+        let shared = countingMode == .exact && (Self.kindOnDisk(path)?.links ?? 1) > 1
+        willTouchDisk()
+        if let reason = await Self.diskRemove(path: path, permanently: permanently) { return .failed(reason) }
+        guard epoch == treeEpoch else { return .removed } // deleted on disk; tree is gone
+        if shared { exactDrifted = true }
+        // The listed size is not what comes off the totals: the file may have
+        // changed since the scan counted it. Read the folder again, and apply the
+        // difference with what it is booked at.
+        _ = await restatContents(of: parent, removed: file)
+        return .removed
     }
 
-    /// The blocking filesystem call, kept off the main actor.
-    private static func diskRemove(path: String, permanently: Bool) async -> Bool {
+    /// The blocking filesystem call, kept off the main actor. Returns why it
+    /// failed, `nil` when it didn't.
+    private static func diskRemove(path: String, permanently: Bool) async -> String? {
         await Task.detached(priority: .userInitiated) {
             let url = URL(fileURLWithPath: path)
             do {
                 if permanently { try FileManager.default.removeItem(at: url) }
                 else { try FileManager.default.trashItem(at: url, resultingItemURL: nil) }
-                return true
-            } catch { return false }
+                return nil
+            } catch { return error.localizedDescription }
         }.value
     }
 
@@ -1251,13 +1494,18 @@ final class ScanController {
     /// node identities are all brought back in sync with what's actually on disk.
     /// This is the shared "re-scan de sous-arbre" brick (SPEC-02) reused by the
     /// FSEvents live refresh (SPEC-04). Only meaningful for host scans, and only
-    /// while no full scan is running (its atomics would collide).
+    /// while no full scan is running (its atomics would collide). Waits for its
+    /// turn; false when, by then, the node is no longer in the tree.
     @discardableResult
     func invalidate(subtree node: FSNode) async -> Bool {
-        guard isHostScan, phase != .scanning, !drainingCancelledScan, !structuralOpActive,
-              root != nil, node.isDirectory, let path = path(for: node) else { return false }
-        structuralOpActive = true
-        defer { structuralOpActive = false }
+        await acquireStructuralOp()
+        defer { releaseStructuralOp() }
+        return await rescanSubtree(node)
+    }
+
+    /// `invalidate(subtree:)`, for a caller that holds the structural operation.
+    private func rescanSubtree(_ node: FSNode) async -> Bool {
+        guard canModifyTree, node.isDirectory, let path = path(for: node) else { return false }
         // Same epoch/ancestor discipline as `remove(directory:)`. The strong
         // ancestors additionally keep the sub-scan's upward propagation safe on
         // its worker threads if a Rescan replaces the tree mid-flight.
@@ -1265,31 +1513,14 @@ final class ScanController {
         let ancestors = Self.retainedAncestors(of: node)
         defer { withExtendedLifetime(ancestors) {} }
 
-        // OLD subtree snapshot (aggregates, folder count, and per-extension bytes
-        // from disk — the same source as the fresh tally, so they reconcile exactly).
-        let oldL = node.aggLogical.load(ordering: .relaxed)
-        let oldP = node.aggPhysical.load(ordering: .relaxed)
-        let oldC = node.fileCount.load(ordering: .relaxed)
-        let oldSparseE = node.aggSparseExcess.load(ordering: .relaxed)
-        let oldCompressedE = node.aggCompressedExcess.load(ordering: .relaxed)
-        let oldDirs = Self.subtreeDirCount(node)
-        // The File-types reconciliation needs a *single-threaded* disk walk of
-        // the subtree's old per-extension bytes. On a refresh rooted near the
-        // home folder (millions of files) that walk dominates the refresh by
-        // minutes — the parallel re-scan itself takes seconds. Above a bound,
-        // skip it: sizes, counts and the tree stay exact; the extensions panel
-        // drifts by this subtree's delta until the next full Rescan (the same
-        // accepted best-effort class as shared-extension changes below).
-        let reconcileExt = oldC <= Self.extReconcileMaxFiles
-        let oldExt: [ExtKey: ExtStat]
-        if reconcileExt {
-            oldExt = await Task.detached(priority: .userInitiated) {
-                DirectoryScanner.subtreeExtensions(path: path)
-            }.value
-            guard epoch == treeEpoch else { return false }
-        } else {
-            oldExt = [:]
-        }
+        // OLD subtree snapshot: aggregates, folder count, and per-extension bytes
+        // where they are known. They can't be read back from the disk, which has
+        // already changed.
+        let booked = node.subtreeTotals
+        let before = Self.census(of: node)
+        let oldExt = node === root
+            ? (scanner as? DirectoryScanner)?.snapshotRawExtensions()
+            : storedExtTable(ofSubtree: node, at: path)
 
         // Capture navigation state that points *into* the subtree — its descendant
         // nodes are about to be replaced by fresh objects — then drop the strong
@@ -1304,16 +1535,11 @@ final class ScanController {
         expanded = expanded.filter { !Self.isDescendant($0, of: node) }
 
         // Detach the old subtree total from the ancestors; the node itself is
-        // rebuilt from zero and re-propagates its fresh total up.
-        var a = node.parent
-        while let n = a {
-            n.aggLogical.wrappingAdd(-oldL, ordering: .relaxed)
-            n.aggPhysical.wrappingAdd(-oldP, ordering: .relaxed)
-            n.fileCount.wrappingAdd(-oldC, ordering: .relaxed)
-            if oldSparseE != 0 { n.aggSparseExcess.wrappingAdd(-oldSparseE, ordering: .relaxed) }
-            if oldCompressedE != 0 { n.aggCompressedExcess.wrappingAdd(-oldCompressedE, ordering: .relaxed) }
-            a = n.parent
-        }
+        // rebuilt from zero and re-propagates its fresh total up. The nodes below
+        // are let go as soon as the re-scan replaces them: whoever still holds
+        // one (a list row, a query's results) must find it marked by then.
+        node.parent?.propagate(-booked)
+        for child in node.children { child.detachSubtree() }
         node.zeroAggregates()
         node.clearUnreadable()
 
@@ -1328,29 +1554,39 @@ final class ScanController {
         // Torn down mid-re-scan (Rescan/Home): the half-reconciled subtree is
         // detached from anything visible; let it be freed with the old tree.
         guard epoch == treeEpoch else { return false }
+        let fresh = node.subtreeTotals
+        node.parent?.settleNewestMTime()
 
-        // Reconcile the global File-types table: subtract the subtree's old
-        // per-extension bytes, add the fresh ones. EXACT for the deletion path
-        // (there `oldExt` is walked *before* the change, so it equals what the
-        // scan booked) and for extensions unique to this subtree. Best-effort for
-        // an extension **also present elsewhere AND changed here** — the true old
-        // sub-contribution isn't stored per node (the low-RAM design), so the
-        // panel may be off by the change delta until the next full rescan. Sizes,
-        // counts and folder count above are always exact.
-        if reconcileExt, let ds = scanner as? DirectoryScanner {
-            ds.subtractExtensions(oldExt)
-            ds.mergeExtensions(sub.snapshotRawExtensions())
-        } else if !reconcileExt {
-            typesDrifted = true // the accepted PR #26 bound, now surfaced
+        // Reconcile the global File-types table. Exact when every folder of the
+        // old subtree had its table stored (or when the subtree is the whole
+        // scan). Otherwise the old sub-contribution is unknown (not stored per
+        // node: the low-RAM design): new extensions show up, but nothing can be
+        // taken out, and the panel is marked as off until the next full Rescan.
+        // Sizes, counts and folder count are always exact.
+        if let ds = scanner as? DirectoryScanner {
+            if let oldExt {
+                ds.subtractExtensions(oldExt)
+                ds.mergeExtensions(sub.snapshotRawExtensions())
+            } else {
+                ds.raiseExtensions(toAtLeast: sub.snapshotRawExtensions())
+                if fresh != booked { typesDrifted = true }
+            }
         }
+        // Files with several names are deduplicated within one pass only: one
+        // whose other name is outside this subtree was just counted again.
+        if sub.sawHardlinks { exactDrifted = true }
+        if node === root { typesDrifted = false; exactDrifted = false } // all of it re-read
         // The subtree's booking was re-derived: per-directory snapshots under
         // it no longer describe the table's "old" — drop them. And the tree now
         // reflects this subtree's new physical total (drift guard honesty).
         pruneExtSnapshots(under: path)
-        noteAppliedPhysical(node.aggPhysical.load(ordering: .relaxed) - oldP)
+        noteAppliedPhysical(fresh.physical - booked.physical)
 
-        // Folder count delta (A7 stays honest across the swap).
-        dirCount += (Self.subtreeDirCount(node) - oldDirs)
+        // Folder count delta (A7 stays honest across the swap), and the folders
+        // that can('t) be read any more.
+        let after = Self.census(of: node)
+        dirCount += after.folders - before.folders
+        errorCount = max(0, errorCount + after.unreadable - before.unreadable)
 
         // Re-bind navigation to the rebuilt nodes by path (identities changed).
         if let p = zoomPathStr, let n = self.node(at: p) { zoomRoot = n }
@@ -1361,7 +1597,7 @@ final class ScanController {
 
         sortCache.removeAll(); fileCache.removeAll()
         refreshTotals()
-        extRows = scanner?.snapshotExtensions(limit: 250) ?? extRows
+        extRows = scanner?.snapshotExtensions(limit: Self.typeRowLimit) ?? extRows
         bump()
         // The rebuilt nodes have fresh identities: an active search would keep
         // matching the freed objects and silently drop this subtree's hits.
@@ -1389,8 +1625,21 @@ final class ScanController {
     private func startWatching() {
         stopWatching()
         guard !liveWatchingSuspended, isHostScan, !watchPaths.isEmpty else { return }
-        let w = FSWatcher(paths: watchPaths) { [weak self] changes in
-            Task { @MainActor in self?.handleDiskChanges(changes) }
+        let epoch = treeEpoch
+        let handler: ([FSChange]) -> Void = { [weak self] changes in
+            Task { @MainActor in
+                // A batch already on its way when the tree was replaced is about
+                // the previous one.
+                guard let self, self.treeEpoch == epoch else { return }
+                self.handleDiskChanges(changes)
+            }
+        }
+        let w: FSWatcher
+        if let start = scanStartEventID {
+            w = FSWatcher(paths: watchPaths, since: start, handler: handler)
+            scanReplay = .delivering
+        } else {
+            w = FSWatcher(paths: watchPaths, handler: handler)
         }
         w.start()
         watcher = w
@@ -1401,6 +1650,8 @@ final class ScanController {
         watcher = nil
         dirtyPaths.removeAll()
         dirtyNeeds.removeAll()
+        partialReads.removeAll()
+        scanReplay = .none
         watchRootChanged = false
         pendingConsentPaths.removeAll()
         pendingConsentFiles = 0
@@ -1433,22 +1684,32 @@ final class ScanController {
     /// (remembering how precise the event was — SPEC-11), then decide whether the
     /// change is big enough to raise the banner. Internal so tests can forge
     /// events (flags included) without waiting on real FSEvents latency.
+    ///
+    /// The first batches after a scan replay what changed while it ran. On a busy
+    /// disk they can name thousands of folders; they are nothing special for the
+    /// reconciler, whose per-cycle cap, clustering and consent bound apply.
     func handleDiskChanges(_ changes: [FSChange]) {
         guard isHostScan, phase == .finished else { return }
         var touched = false
         for c in changes {
+            if c.historyDone {
+                if scanReplay == .delivering { scanReplay = .applying }
+                continue
+            }
             if c.rootChanged { watchRootChanged = true; touched = true; continue }
-            guard let node = nearestNode(toPath: c.path), let np = path(for: node) else { continue }
-            if dirtyPaths.insert(np).inserted { touched = true }
-            // `.subtree` is sticky: a later precise event must not downgrade it.
-            if c.mustScanSubDirs { dirtyNeeds[np] = .subtree }
-            else if dirtyNeeds[np] == nil { dirtyNeeds[np] = .restat }
+            guard let hit = resolveNode(toPath: c.path), let np = path(for: hit.node) else { continue }
+            // Lost detail about a folder the tree doesn't have: listing the one it
+            // is in tells whether it appeared, and only then is it scanned — not
+            // everything around it.
+            if markDirty(np, c.mustScanSubDirs && hit.exact ? .subtree : .restat) { touched = true }
+            partialReads[np] = nil
         }
         // Mid-refresh: keep collecting dirty paths, but reconcile only after —
         // the free-space baseline is stale until the refresh re-bases it, and a
         // bump here would repaint the treemap over half-reconciled aggregates
         // (the transient wrong totals seen while a big subtree re-scans).
         guard !isRefreshing else { return }
+        endScanReplayIfApplied()
         refreshDriftBytes()
         if touched { bump() } // repaint the dirty dots
         updateBannerState()
@@ -1456,9 +1717,27 @@ final class ScanController {
         scheduleReconcile()
     }
 
+    /// Returns whether the path wasn't dirty yet. `.subtree` is sticky: a later
+    /// precise event must not downgrade it.
+    @discardableResult
+    private func markDirty(_ path: String, _ need: DirtyNeed) -> Bool {
+        if need == .subtree || dirtyNeeds[path] == nil { dirtyNeeds[path] = need }
+        return dirtyPaths.insert(path).inserted
+    }
+
+    /// The changes made during the scan are all in the tree: it now stands for
+    /// one moment, and both "changed since the scan" and the drift guard count
+    /// from there.
+    private func endScanReplayIfApplied() {
+        guard scanReplay == .applying, dirtyNeeds.isEmpty else { return }
+        scanReplay = .none
+        rebaselineDrift()
+    }
+
     /// Coherence guard: used-space movement statfs reports minus what the tree
     /// already absorbed. What's left is change the watcher didn't see.
     private func refreshDriftBytes() {
+        guard scanReplay == .none else { return }
         guard let base = baselineFreeBytes, let free = volumeFreeBytes() else { return }
         driftBytes = (base - free) - appliedPhysicalDelta
     }
@@ -1683,49 +1962,90 @@ final class ScanController {
             restatCap: restatCapPerCycle
         )
 
-        // Everything this cycle executes leaves the dirty set now; failures
-        // re-enter it. Consent + deferred paths stay dirty (and keep their dot).
-        func consume(_ target: String) {
-            dirtyNeeds = dirtyNeeds.filter { p, _ in
-                !(p == target || p.hasPrefix(target == "/" ? "/" : target + "/"))
-            }
-            dirtyPaths = dirtyPaths.filter { p in
-                !(p == target || p.hasPrefix(target == "/" ? "/" : target + "/"))
-            }
-        }
-
+        // Each path leaves the dirty set right before it is read (an event that
+        // comes in from then on is news) and re-enters it if that failed. Consent
+        // + deferred paths stay dirty (and keep their dot).
         let epoch = treeEpoch
-        for p in plan.restats {
-            guard epoch == treeEpoch, !isRefreshing else { return }
-            consume(p)
-            guard let node = nearestNode(toPath: p) else { continue }
-            autoRestatCount += 1
-            if !(await restatDirectory(node)) {
-                dirtyPaths.insert(p); dirtyNeeds[p] = .restat
-            }
-        }
-        for p in plan.subtrees {
-            guard epoch == treeEpoch, !isRefreshing else { return }
-            consume(p)
-            guard let node = nearestNode(toPath: p) else { continue }
-            lastAutoSubtreeScan[p] = Date()
-            autoSubtreeScanCount += 1
-            if !(await invalidate(subtree: node)) {
-                dirtyPaths.insert(p); dirtyNeeds[p] = .subtree
+        for (paths, need) in [(plan.restats, DirtyNeed.restat), (plan.subtrees, .subtree)] {
+            for p in paths {
+                await acquireStructuralOp()
+                defer { releaseStructuralOp() }
+                guard epoch == treeEpoch, !isRefreshing else { return }
+                consume(p, need)
+                let outcome = await reconcile(p, need, silently: true)
+                // The path belongs to a tree that is no longer there.
+                guard epoch == treeEpoch else { return }
+                settle(p, need, outcome)
             }
         }
 
+        endScanReplayIfApplied()
         // Re-measure the drift with everything just applied accounted for.
         if !plan.restats.isEmpty || !plan.subtrees.isEmpty {
             refreshDriftBytes()
         }
 
-        pendingConsentPaths = Set(plan.consent)
-        pendingConsentFiles = plan.consent.reduce(0) { total, p in
-            guard let n = node(at: p) else { return total }
-            return total + n.fileCount.load(ordering: .relaxed)
-        }
+        // Less what the re-stats above found gone.
+        let consent = plan.consent.compactMap { p in node(atTreePath: p).map { (path: p, node: $0) } }
+        pendingConsentPaths = Set(consent.map(\.path))
+        pendingConsentFiles = consent.reduce(0) { $0 + $1.node.fileCount.load(ordering: .relaxed) }
         updateBannerState()
+    }
+
+    /// Take what a pass over `path` covers out of the dirty set. A re-stat reads
+    /// one folder: whatever is pending below keeps its own pass — including what
+    /// waits for the user's consent, which would otherwise be forgotten with the
+    /// banner still up.
+    private func consume(_ path: String, _ need: DirtyNeed) {
+        switch need {
+        case .restat:
+            dirtyNeeds[path] = nil
+            dirtyPaths.remove(path)
+        case .subtree:
+            dirtyNeeds = dirtyNeeds.filter { !TreeQuery.covers(path, $0.key) }
+            dirtyPaths = dirtyPaths.filter { !TreeQuery.covers(path, $0) }
+        }
+    }
+
+    /// Run one pass, the structural operation being held. The node is looked up
+    /// now: an earlier pass may have rebuilt it (fresh identity, same path).
+    private func reconcile(_ path: String, _ need: DirtyNeed, silently: Bool) async -> ReadOutcome {
+        switch need {
+        case .restat:
+            guard let node = nearestNode(toPath: path) else { return .applied }
+            if silently { autoRestatCount += 1 }
+            return await restatContents(of: node)
+        case .subtree:
+            guard let node = node(atTreePath: path) else {
+                // Deleted since it was marked. The size limits were checked against
+                // *that* folder: re-scanning the ancestor it leaves behind would
+                // mean the whole home for one `rm -rf`. Listing it is enough.
+                if let survivor = nearestNode(toPath: path), let p = self.path(for: survivor) {
+                    markDirty(p, .restat)
+                    reconcileAgain = true
+                }
+                return .applied
+            }
+            if silently {
+                lastAutoSubtreeScan[path] = Date()
+                autoSubtreeScanCount += 1
+            }
+            return await rescanSubtree(node) ? .applied : .refused
+        }
+    }
+
+    /// Put a path back in the dirty set when its pass didn't settle it.
+    private func settle(_ path: String, _ need: DirtyNeed, _ outcome: ReadOutcome) {
+        switch outcome {
+        case .applied:
+            partialReads[path] = nil
+        case .refused:
+            markDirty(path, need)
+        case .partial:
+            partialReads[path, default: 0] += 1
+            if partialReads[path, default: 0] < Self.maxPartialReads { markDirty(path, need) }
+            else { dirtyPaths.insert(path) }
+        }
     }
 
     /// Reconcile the dirty directories and clear the badge. Precise events get a
@@ -1748,8 +2068,7 @@ final class ScanController {
         var subtreeRoots: [String] = []
         var work: [(path: String, need: DirtyNeed)] = []
         for p in sorted {
-            guard !subtreeRoots.contains(where: { p == $0 || p.hasPrefix($0 == "/" ? "/" : $0 + "/") })
-            else { continue }
+            guard !subtreeRoots.contains(where: { TreeQuery.covers($0, p) }) else { continue }
             let need = dirtyNeeds[p] ?? .restat
             if need == .subtree { subtreeRoots.append(p) }
             work.append((p, need))
@@ -1761,25 +2080,18 @@ final class ScanController {
         defer { isRefreshing = false }
         let epoch = treeEpoch
         for (p, need) in work {
+            await acquireStructuralOp()
+            defer { releaseStructuralOp() }
             guard epoch == treeEpoch else { return } // Rescan/Home mid-refresh
-            // Re-resolve at execution time: an earlier op in this loop may have
-            // rebuilt the node (fresh identity, same path).
-            guard let node = nearestNode(toPath: p) else { continue }
-            let ok = switch need {
-            case .restat: await restatDirectory(node)
-            case .subtree: await invalidate(subtree: node)
-            }
-            if !ok {
-                // Refused (e.g. a delete is in flight) — keep the path dirty so
-                // the next Refresh retries instead of silently forgetting it.
-                dirtyPaths.insert(p)
-                dirtyNeeds[p] = need
-            }
+            let outcome = await reconcile(p, need, silently: false)
+            guard epoch == treeEpoch else { return }
+            settle(p, need, outcome)
         }
         scanDate = Date()
         // Re-baseline the budget so the banner measures drift from *this*
         // refresh; events collected mid-refresh re-evaluate from here (dirty
         // dots stay, banner off until real drift crosses the budget again).
+        scanReplay = .none
         rebaselineDrift()
         diskChanged = false
         bump()   // repaint the dots for any trailing dirty paths
@@ -1796,12 +2108,10 @@ final class ScanController {
     /// re-stats in flight on the same directory converge last-writer-wins
     /// instead of applying a stale difference.
     private struct DirSnapshot {
-        var filesLogical: Int64 = 0
-        var filesPhysical: Int64 = 0
-        var fileCount: Int64 = 0
-        var sparseExcess: Int64 = 0
-        var compressedExcess: Int64 = 0
+        var files = SizeDelta()
         var dominantExt: ExtKey = .none
+        /// Newest write among the direct files, `0` when unknown.
+        var newestMTime: Int64 = 0
         /// Direct child directories, after the same skip rules as the scanner
         /// (skip paths, foreign mount points) — so a structural diff against the
         /// node's children compares like with like.
@@ -1817,14 +2127,19 @@ final class ScanController {
         /// `open()` failed: the directory vanished (its parent's re-stat handles
         /// the removal) or turned unreadable — nothing to apply either way.
         var failed = false
+        /// The listing stopped early or left entries out. What it shows is there;
+        /// what it doesn't show proves nothing.
+        var partial = false
     }
 
     /// Blocking single-directory read — runs on a detached task. Mirrors the
-    /// scanner's child rules (`DirectoryScanner.process`): skipped paths and
-    /// foreign mount points are not counted as children, or the diff would keep
-    /// "discovering" subtrees the scan deliberately excluded (Data firmlink…).
+    /// scanner's child rules (`DirectoryScanner.process`): skipped paths, foreign
+    /// mount points and the scan's other seeds are not counted as children, or
+    /// the diff would keep "discovering" subtrees the scan deliberately excluded
+    /// (Data firmlink…). `known` are the sub-folders the tree has.
     nonisolated private static func snapshotDirectory(
-        path: String, skipPaths: Set<String>, seedPaths: Set<String>, hardlinkAware: Bool
+        path: String, known: [String], skipPaths: Set<String>, seedPaths: Set<String>,
+        hardlinkAware: Bool, reader: DirectoryReader
     ) -> DirSnapshot {
         var snap = DirSnapshot()
         let fd = open(path, O_RDONLY | O_DIRECTORY)
@@ -1834,26 +2149,35 @@ final class ScanController {
         let buf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 16)
         defer { buf.deallocate() }
         let prefix = path == "/" ? "/" : path + "/"
-        enumerateDirectory(fd: fd, buffer: buf, bufferSize: bufSize, hardlinkAware: hardlinkAware) { entry in
+        let errors = reader(fd, buf, bufSize, hardlinkAware) { entry in
             let name = String(
                 decoding: UnsafeRawBufferPointer(start: entry.name, count: entry.nameLength),
                 as: UTF8.self)
             if entry.isDirectory {
                 let childPath = prefix + name
                 if skipPaths.contains(childPath) { return }
-                if entry.isMountPoint && !seedPaths.contains(childPath) { return }
+                if entry.isMountPoint || seedPaths.contains(childPath) { return }
                 snap.subdirNames.insert(name)
             } else {
-                snap.filesLogical += entry.logicalSize
-                snap.filesPhysical += entry.physicalSize
-                snap.fileCount += 1
-                if entry.isSparse { snap.sparseExcess += entry.apparentExcess }
-                else if entry.isCompressed { snap.compressedExcess += entry.apparentExcess }
+                snap.files.logical += entry.logicalSize
+                snap.files.physical += entry.physicalSize
+                snap.files.count += 1
+                if entry.isSparse { snap.files.sparseExcess += entry.apparentExcess }
+                else if entry.isCompressed { snap.files.compressedExcess += entry.apparentExcess }
                 if entry.linkCount > 1 { snap.sawHardlinks = true }
+                snap.newestMTime = max(snap.newestMTime, entry.modTime)
                 snap.items.append(FileItem(name: name, logical: entry.logicalSize, physical: entry.physicalSize,
-                                           compressed: entry.isCompressed))
+                                           compressed: entry.isCompressed, dataless: entry.isDataless))
                 let key = ExtKey(name: entry.name, length: entry.nameLength)
                 snap.ext[key, default: ExtStat()].add(logical: entry.logicalSize, physical: entry.physicalSize)
+            }
+        }
+        if errors > 0 {
+            snap.partial = true
+            // A sub-folder missing from such a listing is only gone if asking for
+            // it by name says so.
+            for name in known where !snap.subdirNames.contains(name) && kindOnDisk(prefix + name) != nil {
+                snap.subdirNames.insert(name)
             }
         }
         var domKey: ExtKey = .none
@@ -1875,17 +2199,25 @@ final class ScanController {
     /// different parents.
     @discardableResult
     func restatDirectory(_ node: FSNode) async -> Bool {
-        await restatDirectContents(of: node) == .applied
+        await acquireStructuralOp()
+        defer { releaseStructuralOp() }
+        return await restatContents(of: node) == .applied
     }
 
-    private enum RestatOutcome { case applied, refused }
+    private enum ReadOutcome {
+        case applied
+        /// The folder couldn't be read to the end: what was learnt is applied,
+        /// the rest is still unknown.
+        case partial
+        case refused
+    }
 
-    private func restatDirectContents(of node: FSNode) async -> RestatOutcome {
-        guard isHostScan, phase != .scanning, !drainingCancelledScan, !structuralOpActive,
-              root != nil, node.isDirectory, let path = path(for: node) else { return .refused }
-        structuralOpActive = true
-        defer { structuralOpActive = false }
-        // Same epoch/ancestor discipline as `invalidate`: hold the (unowned)
+    /// `restatDirectory`, for a caller that holds the structural operation.
+    /// `removed` is a file just deleted from there: should the read fail, its
+    /// own size still comes off.
+    private func restatContents(of node: FSNode, removed: FileItem? = nil) async -> ReadOutcome {
+        guard canModifyTree, node.isDirectory, let path = path(for: node) else { return .refused }
+        // Same epoch/ancestor discipline as `rescanSubtree`: hold the (unowned)
         // parent chain strongly across the suspension, abort if the tree moved.
         let epoch = treeEpoch
         let ancestors = Self.retainedAncestors(of: node)
@@ -1894,119 +2226,172 @@ final class ScanController {
         let seedPaths = Set(nodePaths.values)
         let skip = DirectoryScanner.recommendedSkipPaths(seedPaths: Array(seedPaths))
         let exact = countingMode == .exact
+        let known = node.children.map(\.name)
+        let reader = directoryReader
         let snap = await Task.detached(priority: .userInitiated) {
-            Self.snapshotDirectory(path: path, skipPaths: skip, seedPaths: seedPaths,
-                                   hardlinkAware: exact)
+            DatalessPolicy.withoutDownloading {
+                Self.snapshotDirectory(path: path, known: known, skipPaths: skip, seedPaths: seedPaths,
+                                       hardlinkAware: exact, reader: reader)
+            }
         }.value
         guard epoch == treeEpoch else { return .refused }
         // Vanished or unreadable: the parent's own event reconciles a removal;
         // nothing to apply here (and nothing to retry against).
-        guard !snap.failed else { return .applied }
+        if snap.failed, removed == nil { return .applied }
 
         // The "old" side of the File-types diff must be captured before the
         // structural pass (it clears `fileCache`) and before the file deltas
         // (they move `directFileCount`, the listing's validity tag).
         let oldExt = extSnapshots[path] ?? cachedExtTable(of: node)
 
-        // Structural diff first (against the node *now*, post-suspension).
+        if !snap.failed {
+            if node.isUnreadable { // it was opened just now
+                node.clearUnreadable()
+                errorCount = max(0, errorCount - 1)
+            }
+            guard await reconcileSubfolders(of: node, at: path, with: snap.subdirNames, skipPaths: skip) else {
+                return .refused // torn down mid-scan
+            }
+        }
+
+        // Exact file deltas. Where the read fell short, only growth is proven:
+        // a smaller figure may just be what the listing left out.
+        let complete = !snap.failed && !snap.partial
+        let booked = node.directTotals
+        var delta = snap.files - booked
+        if !complete, snap.failed || delta.shrinks {
+            delta = removed.map { -SizeDelta($0).capped(at: booked) } ?? SizeDelta()
+        }
+        if !delta.isZero {
+            node.adjustDirectFiles(by: delta)
+            node.propagate(delta)
+            noteAppliedPhysical(delta.physical)
+            sortCache.removeAll() // sibling order may have changed
+        }
+        if complete || snap.newestMTime > node.directNewestMTime {
+            node.updateDirectNewestMTime(snap.newestMTime)
+        }
+
+        // File-types: exact diff when we hold this directory's old table
+        // (stored by a previous re-stat, or derivable from a complete cached
+        // listing). Otherwise take out what is known to be gone, if anything,
+        // and mark the drift that remains.
+        if complete, let oldExt {
+            if oldExt != snap.ext, let ds = scanner as? DirectoryScanner {
+                ds.subtractExtensions(oldExt)
+                ds.mergeExtensions(snap.ext)
+                extRows = ds.snapshotExtensions(limit: Self.typeRowLimit)
+            }
+        } else if !delta.isZero {
+            var unexplained = delta
+            if let removed {
+                let known = SizeDelta(removed).capped(at: booked)
+                scanner?.subtractExtensions([
+                    ExtKey(fileName: removed.name):
+                        ExtStat(logical: known.logical, physical: known.physical, count: known.count),
+                ])
+                extRows = scanner?.snapshotExtensions(limit: Self.typeRowLimit) ?? extRows
+                unexplained = delta - (-known)
+            }
+            if !unexplained.isZero { typesDrifted = true }
+        }
+        if exact, snap.sawHardlinks { exactDrifted = true }
+
+        if complete {
+            if node.dominantExt != snap.dominantExt { node.updateDominantExt(snap.dominantExt) }
+            storeExtSnapshot(snap.ext, for: path)
+            // The snapshot *is* the fresh listing — the outline follows for free.
+            var items = snap.items
+            items.sort { $0.physical > $1.physical }
+            if items.count > Self.maxFilesPerFolder {
+                items.removeLast(items.count - Self.maxFilesPerFolder)
+            }
+            fileCache[ObjectIdentifier(node)] = FileListing(count: snap.files.count, items: items)
+        } else {
+            fileCache[ObjectIdentifier(node)] = nil // re-enumerate fresh next time
+        }
+
+        refreshTotals()
+        bump()
+        return snap.partial ? .partial : .applied
+    }
+
+    /// Structural half of a re-stat: make the sub-folders of `node` in the tree
+    /// the ones that are on disk. Returns false when the tree was replaced while
+    /// the new ones were being scanned.
+    private func reconcileSubfolders(
+        of node: FSNode, at path: String, with names: Set<String>, skipPaths: Set<String>
+    ) async -> Bool {
         // Disappeared: subtract the subtree's aggregates and detach — the same
         // brick as user deletion, so navigation state is lifted to a survivor.
-        // File-types: content gone from disk can't be re-walked, but a *leaf*
-        // directory a past re-stat snapshotted is fully known — subtract its
-        // table exactly (the QA case: a watched download vanishing). Anything
-        // deeper or never-snapshotted stays a marked drift.
+        // File-types: content gone from disk can't be re-walked, but a directory
+        // past re-stats snapshotted (down to its last sub-folder) is fully known
+        // — subtract its table exactly (the QA case: a watched download
+        // vanishing). Anything else stays a marked drift.
+        let exact = countingMode == .exact
         let prefix = path == "/" ? "/" : path + "/"
         let currentDirs = node.children
         let currentNames = Set(currentDirs.map(\.name))
-        for child in currentDirs where !snap.subdirNames.contains(child.name) {
-            let childPath = prefix + child.name
-            if let known = extSnapshots[childPath], child.childCount == 0,
-               let ds = scanner as? DirectoryScanner {
-                ds.subtractExtensions(known)
-                extRows = ds.snapshotExtensions(limit: 250)
-            } else if child.fileCount.load(ordering: .relaxed) > 0 {
+        for child in currentDirs where !names.contains(child.name) {
+            if let known = storedExtTable(ofSubtree: child, at: prefix + child.name) {
+                scanner?.subtractExtensions(known)
+                extRows = scanner?.snapshotExtensions(limit: Self.typeRowLimit) ?? extRows
+            } else {
                 typesDrifted = true
             }
-            pruneExtSnapshots(under: childPath)
+            // Which files in there had other names can't be asked any more.
+            if exact, child.fileCount.load(ordering: .relaxed) > 0,
+               (scanner as? DirectoryScanner)?.sawHardlinks == true { exactDrifted = true }
             applyDirectoryRemoval(child)
         }
         // Appeared: attach fresh nodes and scan *only that new content*, all
         // under one parallel sub-scanner (multi-seed). Their extensions merge
         // exactly — nothing of it was ever booked before.
-        let appeared = snap.subdirNames.subtracting(currentNames).sorted()
-        if !appeared.isEmpty {
-            var seeds: [DirectoryScanner.Seed] = []
-            for name in appeared {
-                let child = FSNode(name: name, parent: node, isDirectory: true)
-                node.appendChild(child)
-                seeds.append(.init(path: prefix + name, node: child))
-            }
-            let sub = DirectoryScanner(
-                root: node, seeds: seeds, skipPaths: skip, exact: countingMode == .exact)
-            activeSubScan = sub
-            sub.start()
-            await Task.detached(priority: .userInitiated) { sub.waitUntilFinished() }.value
-            activeSubScan = nil
-            guard epoch == treeEpoch else { return .refused } // torn down mid-scan
-            dirCount += sub.directoryCount
-            var addedPhysical: Int64 = 0
-            for seed in seeds { addedPhysical += seed.node.aggPhysical.load(ordering: .relaxed) }
-            noteAppliedPhysical(addedPhysical)
-            if let ds = scanner as? DirectoryScanner {
-                ds.mergeExtensions(sub.snapshotRawExtensions())
-                extRows = ds.snapshotExtensions(limit: 250)
-            }
+        let appeared = names.subtracting(currentNames).sorted()
+        guard !appeared.isEmpty else { return true }
+        let epoch = treeEpoch
+        var seeds: [DirectoryScanner.Seed] = []
+        for name in appeared {
+            let child = FSNode(name: name, parent: node, isDirectory: true)
+            node.appendChild(child)
+            seeds.append(.init(path: prefix + name, node: child))
         }
+        let sub = DirectoryScanner(root: node, seeds: seeds, skipPaths: skipPaths, exact: exact)
+        activeSubScan = sub
+        sub.start()
+        await Task.detached(priority: .userInitiated) { sub.waitUntilFinished() }.value
+        activeSubScan = nil
+        guard epoch == treeEpoch else { return false }
+        dirCount += sub.directoryCount
+        var addedPhysical: Int64 = 0
+        for seed in seeds {
+            addedPhysical += seed.node.aggPhysical.load(ordering: .relaxed)
+            errorCount += Self.census(of: seed.node).unreadable
+        }
+        noteAppliedPhysical(addedPhysical)
+        if sub.sawHardlinks { exactDrifted = true } // deduplicated among themselves only
+        if let ds = scanner as? DirectoryScanner {
+            ds.mergeExtensions(sub.snapshotRawExtensions())
+            extRows = ds.snapshotExtensions(limit: Self.typeRowLimit)
+        }
+        sortCache.removeAll() // the folder grew, and so did all those above it
+        return true
+    }
 
-        // Exact file deltas.
-        let dLogical = snap.filesLogical - node.directFilesLogical
-        let dPhysical = snap.filesPhysical - node.directFilesPhysical
-        let dCount = snap.fileCount - node.directFileCount
-        let dSparseE = snap.sparseExcess - node.directSparseExcess
-        let dCompressedE = snap.compressedExcess - node.directCompressedExcess
-        if dLogical != 0 || dPhysical != 0 || dCount != 0 || dSparseE != 0 || dCompressedE != 0 {
-            node.adjustDirectFiles(logical: dLogical, physical: dPhysical, count: dCount,
-                                   sparseExcess: dSparseE, compressedExcess: dCompressedE)
-            var n: FSNode? = node
-            while let a = n {
-                a.aggLogical.wrappingAdd(dLogical, ordering: .relaxed)
-                a.aggPhysical.wrappingAdd(dPhysical, ordering: .relaxed)
-                a.fileCount.wrappingAdd(dCount, ordering: .relaxed)
-                if dSparseE != 0 { a.aggSparseExcess.wrappingAdd(dSparseE, ordering: .relaxed) }
-                if dCompressedE != 0 { a.aggCompressedExcess.wrappingAdd(dCompressedE, ordering: .relaxed) }
-                n = a.parent
+    /// Per-extension table a whole subtree is booked with, or nil when one of its
+    /// folders was never re-read since the scan nor listed completely.
+    private func storedExtTable(ofSubtree node: FSNode, at path: String) -> [ExtKey: ExtStat]? {
+        var total: [ExtKey: ExtStat] = [:]
+        var stack = [(node: node, path: path)]
+        while let (folder, folderPath) = stack.popLast() {
+            if folder.directFileCount > 0 {
+                guard let table = extSnapshots[folderPath] ?? cachedExtTable(of: folder) else { return nil }
+                for (key, stat) in table { total[key, default: ExtStat()].merge(stat) }
             }
-            noteAppliedPhysical(dPhysical)
-            sortCache.removeAll() // sibling order may have changed
+            let prefix = folderPath == "/" ? "/" : folderPath + "/"
+            for child in folder.children { stack.append((child, prefix + child.name)) }
         }
-        if node.dominantExt != snap.dominantExt { node.updateDominantExt(snap.dominantExt) }
-
-        // File-types: exact diff when we hold this directory's old table
-        // (stored by a previous re-stat, or derivable from a complete cached
-        // listing); otherwise leave the panel untouched and mark the drift.
-        if let oldExt {
-            if oldExt != snap.ext, let ds = scanner as? DirectoryScanner {
-                ds.subtractExtensions(oldExt)
-                ds.mergeExtensions(snap.ext)
-                extRows = ds.snapshotExtensions(limit: 250)
-            }
-        } else if dLogical != 0 || dPhysical != 0 || dCount != 0 {
-            typesDrifted = true
-        }
-        storeExtSnapshot(snap.ext, for: path)
-        if exact, snap.sawHardlinks { exactDrifted = true }
-
-        // The snapshot *is* the fresh listing — the outline follows for free.
-        var items = snap.items
-        items.sort { $0.physical > $1.physical }
-        if items.count > Self.maxFilesPerFolder {
-            items.removeLast(items.count - Self.maxFilesPerFolder)
-        }
-        fileCache[ObjectIdentifier(node)] = FileListing(count: snap.fileCount, items: items)
-
-        refreshTotals()
-        bump()
-        return .applied
+        return total
     }
 
     /// Complete listing from `fileCache` → per-extension table, or nil when the
@@ -2136,6 +2521,9 @@ final class ScanController {
 
     private func refresh(final: Bool) {
         guard let scanner, let root else { return }
+        // Asked before the totals are read, not after: workers may book their
+        // last folders in between, and nothing would read the totals again.
+        let done = scanner.isFinished
 
         totalLogical = root.aggLogical.load(ordering: .relaxed)
         totalPhysical = root.aggPhysical.load(ordering: .relaxed)
@@ -2156,10 +2544,10 @@ final class ScanController {
         // often than the size refresh.
         tickIndex += 1
         if final || tickIndex % 4 == 0 {
-            extRows = scanner.snapshotExtensions(limit: 250)
+            extRows = scanner.snapshotExtensions(limit: Self.typeRowLimit)
         }
 
-        if scanner.isFinished && phase == .scanning {
+        if done && phase == .scanning {
             if let f = scanner.failure {
                 phase = .failed
                 failureMessage = f
@@ -2176,7 +2564,7 @@ final class ScanController {
             }
             filesPerSecond = 0
             stopTimer()
-            extRows = scanner.snapshotExtensions(limit: 250)
+            extRows = scanner.snapshotExtensions(limit: Self.typeRowLimit)
         }
 
         bump()
@@ -2187,5 +2575,13 @@ final class ScanController {
         // The tree may have been rebuilt under the verdicts (SPEC-02 invalidate
         // replaces nodes with fresh objects); re-resolve them by path.
         if !verdictPaths.isEmpty { rebindVerdicts() }
+    }
+}
+
+private extension SizeDelta {
+    /// One file's share of its folder's totals.
+    init(_ file: ScanController.FileItem) {
+        self.init(logical: file.logical, physical: file.physical, count: 1,
+                  sparseExcess: file.sparseExcess, compressedExcess: file.compressedExcess)
     }
 }

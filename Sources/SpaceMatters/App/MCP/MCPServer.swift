@@ -187,9 +187,7 @@ final class MCPServer: @unchecked Sendable {
     /// the model reads as this server's own words. Never shortened, unlike the
     /// names of the digest — a path is there to be sent back.
     static func printable(_ text: String) -> String {
-        String(String.UnicodeScalarView(text.unicodeScalars.filter {
-            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
-        }))
+        TreeDigest.sanitizePath(text)
     }
 
     private func wirePath(_ node: FSNode, _ index: TreeQuery.Index) -> String {

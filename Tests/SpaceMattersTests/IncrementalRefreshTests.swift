@@ -46,7 +46,7 @@ import Foundation
     static func waitUntil(timeout: TimeInterval = 5, _ cond: () -> Bool) async {
         let end = Date().addingTimeInterval(timeout)
         while !cond() && Date() < end {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            pumpMainRunLoop()
             await Task.yield()
         }
     }

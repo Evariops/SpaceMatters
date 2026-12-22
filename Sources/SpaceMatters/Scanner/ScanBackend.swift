@@ -57,14 +57,32 @@ extension ScanBackend {
     func diagnostics() -> String { source.label }
 }
 
+/// The backend of a scan whose command isn't known yet — asking a VM where it
+/// keeps its containers can take seconds. It holds the place of the real one, so
+/// the window shows a scan under way that Stop and Home can end like any other.
+final class PendingScan: ScanBackend {
+    let source: ScanSource
+    init(source: ScanSource) { self.source = source }
+
+    func start() {}
+    func cancel() {}
+    let isFinished = false
+    let directoryCount: Int64 = 0
+    let scanErrorCount: Int64 = 0
+    func snapshotExtensions(limit: Int) -> [ExtRow] { [] }
+}
+
 /// Builds the streamed-`find` command every SSH-based backend shares. Records are
 /// `<type>\t<blocks>\t<bytes>\t<path>\0` (NUL-terminated so newlines in names
-/// can't split a record); `stdbuf -o0` keeps it unbuffered so results stream.
+/// can't split a record). `stdbuf -o4K` writes every 4 KiB, whatever the output
+/// is connected to: some fifty records, so results still stream from a slow
+/// disk, without the write per field that unbuffered output costs (`-o0` took
+/// six times as long on 30,000 files).
 enum RemoteFind {
     static let printf = "%y\\t%b\\t%s\\t%p\\0"
 
     static func command(rootPath: String, sudo: Bool = false) -> String {
-        "\(sudo ? "sudo " : "")stdbuf -o0 find \(shellQuote(rootPath)) -xdev -printf '\(printf)'"
+        "\(sudo ? "sudo " : "")stdbuf -o4K find \(shellQuote(rootPath)) -xdev -printf '\(printf)'"
     }
 
     static func shellQuote(_ s: String) -> String {

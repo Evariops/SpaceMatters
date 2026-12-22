@@ -10,12 +10,16 @@ import Foundation
 struct Reconciliation: Equatable {
     let volumeUsed: Int64        // total − available, the OS's "used"
     let scanned: Int64           // our measured on-disk total
-    let trash: Int64             // ~/.Trash + this volume's .Trashes
+    let trash: Int64             // ~/.Trash + this volume's .Trashes — the part of `scanned` sitting there
     let purgeable: Int64         // reclaimable: local snapshots, caches (Apple's estimate)
     let snapshotCount: Int       // local APFS / Time Machine snapshots
     let skippedPaths: Int64      // paths the scan couldn't read (permissions/errors)
 
-    var accountedFor: Int64 { scanned + trash + purgeable }
+    /// The trash folders are on the volume, so the scan already went through
+    /// them: adding `trash` here would count it twice and hide as much of what
+    /// is really unaccounted for. (Unreadable without Full Disk Access — for the
+    /// scan and for this measure alike.)
+    var accountedFor: Int64 { scanned + purgeable }
     var unaccounted: Int64 { max(0, volumeUsed - accountedFor) }
     var scanExceedsUsed: Bool { scanned > volumeUsed }
 
@@ -52,8 +56,7 @@ struct Reconciliation: Equatable {
         var total: Int64 = 0
         // `~/.Trash` lives on the home volume: attribute it to the reconciled
         // volume only when that's actually where home is — an external disk
-        // would otherwise inherit the internal disk's trash, inflating
-        // `accountedFor` and zeroing out `unaccounted`.
+        // would otherwise show the internal disk's trash as part of its own.
         var candidates = [volumeURL.appendingPathComponent(".Trashes/\(getuid())")]
         let home = FileManager.default.homeDirectoryForCurrentUser
         if sameVolume(home, volumeURL) {

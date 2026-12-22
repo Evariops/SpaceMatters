@@ -25,7 +25,7 @@ import simd
         controller.scan(url: url)
         let deadline = Date().addingTimeInterval(5)
         while controller.phase == .scanning && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            pumpMainRunLoop()
             await Task.yield()
         }
         return controller
@@ -234,7 +234,7 @@ import simd
         c.rescan()
         let deadline = Date().addingTimeInterval(5)
         while c.phase == .scanning && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            pumpMainRunLoop()
             await Task.yield()
         }
         #expect(c.verdictCount == 1)
@@ -260,7 +260,7 @@ import simd
         c.scan(url: root)
         let deadline = Date().addingTimeInterval(5)
         while c.phase == .scanning && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            pumpMainRunLoop()
             await Task.yield()
         }
         #expect(c.verdictCount == 0)
@@ -281,7 +281,7 @@ import simd
         c.scan(url: other)
         let deadline = Date().addingTimeInterval(5)
         while c.phase == .scanning && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            pumpMainRunLoop()
             await Task.yield()
         }
         #expect(c.verdictCount == 0)

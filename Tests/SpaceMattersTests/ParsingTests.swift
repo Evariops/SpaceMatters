@@ -31,11 +31,12 @@ import Foundation
 
     // J9: reconciliation arithmetic (the derived breakdown fields).
     @Test func reconciliationArithmetic() {
-        // Scan explains part of "used"; the rest splits into trash/purgeable/unaccounted.
+        // Scan explains part of "used"; the rest splits into purgeable/unaccounted.
+        // The trash is inside the scan: shown, never added on top.
         let r = Reconciliation(volumeUsed: 1000, scanned: 600, trash: 100,
                                purgeable: 150, snapshotCount: 2, skippedPaths: 3)
-        #expect(r.accountedFor == 850)          // 600 + 100 + 150
-        #expect(r.unaccounted == 150)           // 1000 − 850
+        #expect(r.accountedFor == 750)          // 600 + 150
+        #expect(r.unaccounted == 250)           // 1000 − 750
         #expect(!r.scanExceedsUsed)
 
         // Attribution over hardlinks/clones can push the scan above "used".

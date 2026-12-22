@@ -1,8 +1,9 @@
 import Foundation
 
 /// Read-only queries over a scanned tree, shared by the digest and — from
-/// SPEC-14 phase 2 — the MCP tool surface. Pure walks over `FSNode`: no AppKit,
-/// no MainActor, no filesystem access.
+/// SPEC-14 phase 2 — the MCP tool surface. Walks over `FSNode`: no AppKit, no
+/// MainActor, no filesystem access beyond resolving symlinks in a path that
+/// doesn't match the tree as given (`canonicalPath`).
 enum TreeQuery {
 
     /// **Approximate** file-type breakdown of a subtree.
@@ -50,6 +51,48 @@ enum TreeQuery {
 
     // MARK: Path ↔ node
 
+    /// `path` with every symlink resolved, the way FSEvents reports it. What
+    /// doesn't exist (any more) can't be resolved: the deepest ancestor still
+    /// there is, and the rest is appended untouched.
+    ///
+    /// `realpath(3)`, not `URL.resolvingSymlinksInPath()`: Foundation also
+    /// *removes* a leading `/private`, which is precisely where a scan of `/`
+    /// holds `/var`, `/tmp` and `/etc`.
+    static func canonicalPath(_ path: String) -> String {
+        guard path.hasPrefix("/") else { return path }
+        var head = path
+        var tail = ""
+        while true {
+            if let resolved = realpath(head, nil) {
+                defer { free(resolved) }
+                let base = String(cString: resolved)
+                return tail.isEmpty ? base : (base == "/" ? "" : base) + tail
+            }
+            guard head != "/", let slash = head.utf8.lastIndex(of: UInt8(ascii: "/")) else { return path }
+            tail = String(head[slash...]) + tail
+            head = slash == head.startIndex ? "/" : String(head[..<slash])
+        }
+    }
+
+    /// Whether `path` is `base` or lies below it.
+    static func covers(_ base: String, _ path: String) -> Bool {
+        path == base || path.hasPrefix(base == "/" ? "/" : base + "/")
+    }
+
+    /// Follow `path` down from `node`, which sits at `base`, name by name.
+    /// Returns the last folder that is in the tree, and whether it is the one
+    /// asked for; `nil` when `path` isn't below `base`.
+    static func descend(from node: FSNode, at base: String, to path: String) -> (node: FSNode, exact: Bool)? {
+        guard covers(base, path) else { return nil }
+        guard path != base else { return (node, true) }
+        var current = node
+        for name in path.dropFirst(base == "/" ? 1 : base.count + 1).split(separator: "/") where name != "." {
+            guard let child = current.children.first(where: { $0.name == name }) else { return (current, false) }
+            current = child
+        }
+        return (current, true)
+    }
+
     /// Path mapping for a single-seed scan (`--mcp`, `--briefing`). The GUI has
     /// its own multi-seed version on `ScanController`; this one needs no seed map
     /// because there is exactly one root, which also makes the fence trivial:
@@ -58,12 +101,19 @@ enum TreeQuery {
         let root: FSNode
         let rootPath: String
 
+        /// Called off the main actor on the *live* tree, where a refresh can
+        /// replace a folder between the query that returned it and this call.
+        /// Its ancestors are gone by then: the answer says so with a leading
+        /// `…`, rather than passing what is left of the path for a whole one.
         func path(of node: FSNode) -> String {
             var components: [String] = []
-            var current: FSNode? = node
-            while let n = current, n !== root {
-                components.append(n.name)
-                current = n.parent
+            var current = node
+            while current !== root {
+                components.append(current.name)
+                guard let parent = current.parentAcrossThreads else {
+                    return "…/" + components.reversed().joined(separator: "/")
+                }
+                current = parent
             }
             guard !components.isEmpty else { return rootPath }
             let tail = components.reversed().joined(separator: "/")
@@ -73,23 +123,18 @@ enum TreeQuery {
         /// `nil` for anything outside the scan — never a silent re-scan, and
         /// never a walk of the real filesystem.
         func node(at path: String) -> FSNode? {
-            let target = path.hasSuffix("/") && path != "/" ? String(path.dropLast()) : path
-            if target == rootPath || target.isEmpty || target == "." { return root }
-            let base = rootPath == "/" ? "/" : rootPath + "/"
-            let relative: Substring
-            if target.hasPrefix(base) {
-                relative = target.dropFirst(base.count)
-            } else if !target.hasPrefix("/") {
-                relative = Substring(target) // accept paths relative to the root
-            } else {
-                return nil
+            guard path.hasPrefix("/") else { // accept paths relative to the root
+                return find("/" + path, under: "/")
             }
-            var node = root
-            for component in relative.split(separator: "/") where component != "." {
-                guard let child = node.children.first(where: { $0.name == component }) else { return nil }
-                node = child
-            }
-            return node
+            if let node = find(path, under: rootPath) { return node }
+            // Same place, other name: `/var/log` typed for what a scan of `/`
+            // holds as `/private/var/log`, or a scan started through a symlink.
+            return find(TreeQuery.canonicalPath(path), under: TreeQuery.canonicalPath(rootPath))
+        }
+
+        private func find(_ path: String, under base: String) -> FSNode? {
+            guard let hit = TreeQuery.descend(from: root, at: base, to: path), hit.exact else { return nil }
+            return hit.node
         }
     }
 
@@ -160,14 +205,17 @@ enum TreeQuery {
         case "b" where unit == "b": multiplier = 1
         default: return nil
         }
-        return Int64(value * multiplier)
+        // More bytes than an `Int64` counts is a typo, not a size.
+        return Int64(exactly: (value * multiplier).rounded(.down))
     }
 
     /// `90d`, `6mo`, `1y`, `18m` (months) — durations as a human types them.
     static func parseDays(_ text: String) -> Double? {
         let trimmed = text.trimmingCharacters(in: .whitespaces).lowercased()
         let digits = trimmed.prefix { $0.isNumber || $0 == "." }
-        guard let value = Double(digits), value >= 0 else { return nil }
+        // Bounded so that callers can turn the answer into whole months or years
+        // without checking that it fits an integer.
+        guard let value = Double(digits), value >= 0, value <= 1_000_000 else { return nil }
         switch trimmed.dropFirst(digits.count).trimmingCharacters(in: .whitespaces) {
         case "", "d", "day", "days": return value
         case "w", "week", "weeks": return value * 7

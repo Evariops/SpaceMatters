@@ -19,8 +19,13 @@ final class FSNode {
     // `_children`, so a surviving descendant whose ancestor was detached would
     // otherwise dangle. The liveness check costs nothing next to the syscalls and
     // turns any such bug into a diagnosable trap instead of silent corruption.
-    unowned let parent: FSNode?
+    //
+    // Read through `parent`, never directly: a node that left the tree may
+    // outlive its ancestors (a list row, an open confirmation still hold it).
+    private unowned let link: FSNode?
     let isDirectory: Bool
+    /// Set for good when the node leaves the tree — see `detachSubtree`.
+    private let detached = Atomic<Bool>(false)
 
     /// Subtree totals — sum of direct files of this node and all descendants.
     let aggLogical = Atomic<Int64>(0)
@@ -73,8 +78,45 @@ final class FSNode {
 
     init(name: String, parent: FSNode?, isDirectory: Bool = true) {
         self.name = name
-        self.parent = parent
+        self.link = parent
         self.isDirectory = isDirectory
+    }
+
+    // MARK: Ancestry
+
+    /// `nil` for the root, and for a node that left the tree: its own subtree is
+    /// all it may still speak for, the ancestors can already be freed.
+    ///
+    /// Safe where the tree is modified (the main actor) and for a thread whose
+    /// tree cannot change under it (a scan worker). Anyone else climbs with
+    /// `parentAcrossThreads`.
+    var parent: FSNode? { isDetached ? nil : link }
+
+    /// `parent` for a thread that races the main actor's tree surgery. Nodes are
+    /// marked detached under this same lock, and all of them before the first
+    /// one is freed — so the link is either retained here in time, or not
+    /// followed at all.
+    var parentAcrossThreads: FSNode? {
+        gTreeLock.lock(); defer { gTreeLock.unlock() }
+        return parent
+    }
+
+    /// The node is no longer part of the tree it was scanned into: a re-scan
+    /// replaced it, or its folder is gone. It stays a valid object for whoever
+    /// holds it, but nothing may be done to the disk or to the totals through it.
+    var isDetached: Bool { detached.load(ordering: .relaxed) }
+
+    /// Mark this node and everything below it as out of the tree. Must run
+    /// while the subtree is still whole, before the reference that keeps it
+    /// alive is dropped.
+    func detachSubtree() {
+        var stack = [self]
+        while let node = stack.popLast() {
+            gTreeLock.lock()
+            node.detached.store(true, ordering: .relaxed)
+            stack.append(contentsOf: node._children)
+            gTreeLock.unlock()
+        }
     }
 
     // MARK: Child access (guarded — written by scanner, read by UI)
@@ -141,6 +183,63 @@ final class FSNode {
         _directFileCount.store(max(0, directFileCount + count), ordering: .relaxed)
         _directSparseExcess.store(max(0, directSparseExcess + sparseExcess), ordering: .relaxed)
         _directCompressedExcess.store(max(0, directCompressedExcess + compressedExcess), ordering: .relaxed)
+    }
+
+    func adjustDirectFiles(by delta: SizeDelta) {
+        adjustDirectFiles(logical: delta.logical, physical: delta.physical, count: delta.count,
+                          sparseExcess: delta.sparseExcess, compressedExcess: delta.compressedExcess)
+    }
+
+    /// What this directory's own files are booked at.
+    var directTotals: SizeDelta {
+        SizeDelta(logical: directFilesLogical, physical: directFilesPhysical, count: directFileCount,
+                  sparseExcess: directSparseExcess, compressedExcess: directCompressedExcess)
+    }
+
+    /// What the whole subtree is booked at.
+    var subtreeTotals: SizeDelta {
+        SizeDelta(logical: aggLogical.load(ordering: .relaxed), physical: aggPhysical.load(ordering: .relaxed),
+                  count: fileCount.load(ordering: .relaxed),
+                  sparseExcess: aggSparseExcess.load(ordering: .relaxed),
+                  compressedExcess: aggCompressedExcess.load(ordering: .relaxed))
+    }
+
+    /// Add a change to this node's subtree totals and to every ancestor's: a
+    /// node always holds the sum of what is below it.
+    func propagate(_ delta: SizeDelta) {
+        guard !delta.isZero else { return }
+        var node: FSNode? = self
+        while let n = node {
+            n.aggLogical.wrappingAdd(delta.logical, ordering: .relaxed)
+            n.aggPhysical.wrappingAdd(delta.physical, ordering: .relaxed)
+            n.fileCount.wrappingAdd(delta.count, ordering: .relaxed)
+            if delta.sparseExcess != 0 { n.aggSparseExcess.wrappingAdd(delta.sparseExcess, ordering: .relaxed) }
+            if delta.compressedExcess != 0 {
+                n.aggCompressedExcess.wrappingAdd(delta.compressedExcess, ordering: .relaxed)
+            }
+            node = n.parent
+        }
+    }
+
+    /// Record the newest write among this directory's own files, as just re-read.
+    func updateDirectNewestMTime(_ time: Int64) {
+        _directNewestMTime.store(time, ordering: .relaxed)
+        settleNewestMTime()
+    }
+
+    /// Re-derive the watermark here and up the chain after a change to the
+    /// finished tree. Unlike `raiseNewestMTime` it also comes *down*, when what
+    /// was newest is gone. Stops at the first ancestor it doesn't move.
+    func settleNewestMTime() {
+        var node: FSNode? = self
+        while let n = node {
+            let newest = n.children.reduce(n.directNewestMTime) {
+                max($0, $1.newestMTime.load(ordering: .relaxed))
+            }
+            guard newest != n.newestMTime.load(ordering: .relaxed) else { return }
+            n.newestMTime.store(newest, ordering: .relaxed)
+            node = n.parent
+        }
     }
 
     /// Raise the subtree's newest-write watermark. Sizes accumulate, timestamps
@@ -229,6 +328,35 @@ extension FSNode: Hashable {
     func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
 }
 
+/// The sums a node carries, or a signed change to them.
+struct SizeDelta: Equatable {
+    var logical: Int64 = 0
+    var physical: Int64 = 0
+    var count: Int64 = 0
+    var sparseExcess: Int64 = 0
+    var compressedExcess: Int64 = 0
+
+    var isZero: Bool { self == SizeDelta() }
+    /// At least one of the figures people see goes down.
+    var shrinks: Bool { logical < 0 || physical < 0 || count < 0 }
+
+    static func - (a: SizeDelta, b: SizeDelta) -> SizeDelta {
+        SizeDelta(logical: a.logical - b.logical, physical: a.physical - b.physical, count: a.count - b.count,
+                  sparseExcess: a.sparseExcess - b.sparseExcess,
+                  compressedExcess: a.compressedExcess - b.compressedExcess)
+    }
+
+    static prefix func - (a: SizeDelta) -> SizeDelta { SizeDelta() - a }
+
+    /// No figure above the one `other` has: taking more out of a total than was
+    /// ever put in is how a folder ends up with a negative size.
+    func capped(at other: SizeDelta) -> SizeDelta {
+        SizeDelta(logical: min(logical, other.logical), physical: min(physical, other.physical),
+                  count: min(count, other.count), sparseExcess: min(sparseExcess, other.sparseExcess),
+                  compressedExcess: min(compressedExcess, other.compressedExcess))
+    }
+}
+
 /// The gap between an item's *apparent* size (content length — the Finder's
 /// "Size", what a copy/upload/backup writes) and its *on-disk* footprint
 /// (allocated blocks — what deleting frees).
@@ -243,7 +371,8 @@ struct SizeDivergence: Equatable {
     let onDisk: Int64
     let apparent: Int64
     /// Apparent bytes not backed by blocks, split by cause. May not sum to the
-    /// whole gap: streamed scans can't classify, and block padding offsets it.
+    /// whole gap: streamed scans can't classify, block padding offsets it, and
+    /// files whose content was left in the cloud are neither of the two.
     let sparseExcess: Int64
     let compressedExcess: Int64
 
@@ -270,7 +399,7 @@ struct SizeDivergence: Equatable {
         case (true, true): return "sparse + compressed"
         case (true, false): return "sparse"
         case (false, true): return "compressed"
-        case (false, false): return "sparse or compressed"
+        case (false, false): return "sparse, compressed or cloud-only"
         }
     }
 
@@ -283,7 +412,7 @@ struct SizeDivergence: Equatable {
         case (false, true):
             s += "\nCompressed by the filesystem: the content is larger than the space it occupies."
         case (false, false):
-            s += "\nThe content is larger than the space it occupies (sparse or compressed files)."
+            s += "\nThe content is larger than the space it occupies (sparse, compressed or cloud-only files)."
         }
         return s
     }

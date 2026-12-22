@@ -34,6 +34,11 @@ enum FSAttr {
     /// Distinguishes "smaller on disk because compressed" from "smaller on disk
     /// because sparse" — the two causes call for different user guidance.
     static let ufCompressed: UInt32     = 0x0000_0020
+    /// The entry is a placeholder: its content (or, for a folder, its listing)
+    /// was left on a server — iCloud Drive and other file providers — and is
+    /// downloaded on first access. A length with no blocks behind it, like a
+    /// sparse file, but nothing like one to whoever reads the explanation.
+    static let sfDataless: UInt32       = 0x4000_0000
 
     // Directory attribute bits
     static let dirMountStatus: UInt32   = 0x0000_0004
@@ -98,11 +103,45 @@ struct BulkEntry {
     /// images, database preallocations…). Never true for block-padded regular
     /// files — padding makes the physical size *larger*, not smaller.
     @inline(__always)
-    var isSparse: Bool { !isCompressed && physicalSize < logicalSize }
+    var isSparse: Bool { !isCompressed && !isDataless && physicalSize < logicalSize }
+
+    /// Content not on this disk at all — see `FSAttr.sfDataless`.
+    @inline(__always)
+    var isDataless: Bool { flags & FSAttr.sfDataless != 0 }
 
     /// Bytes of apparent size not backed by disk blocks (0 for ordinary files).
     @inline(__always)
     var apparentExcess: Int64 { max(0, logicalSize - physicalSize) }
+}
+
+/// Measuring a disk must not fill it: by default the kernel downloads a
+/// placeholder folder the moment someone lists it (`FSAttr.sfDataless`), which
+/// also parks the reader until the server answers. With the policy off, that
+/// access fails with `EDEADLK` instead.
+enum DatalessPolicy {
+    // sys/resource.h
+    private static let materialize: Int32 = 3 // IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
+    private static let thread: Int32 = 1      // IOPOL_SCOPE_THREAD
+    private static let off: Int32 = 1         // IOPOL_MATERIALIZE_DATALESS_FILES_OFF
+
+    /// For a thread of our own, which only ever reads: off until it exits.
+    static func neverDownloadOnThisThread() {
+        _ = setiopolicy_np(materialize, thread, off)
+    }
+
+    /// For a borrowed thread (the concurrency pool): off for the duration of
+    /// `body`, then back to what it was. `body` must not suspend — it couldn't,
+    /// being synchronous, and that is what keeps the policy on one thread.
+    static func withoutDownloading<T>(_ body: () -> T) -> T {
+        let previous = getiopolicy_np(materialize, thread)
+        neverDownloadOnThisThread()
+        defer { if previous >= 0 { _ = setiopolicy_np(materialize, thread, previous) } }
+        return body()
+    }
+
+    /// Whether a failed access (`errno`) only means "this folder's content is
+    /// not on this disk". Not an error, then: nothing in there takes any space.
+    static func isPlaceholder(_ code: Int32) -> Bool { code == EDEADLK }
 }
 
 /// Enumerate every direct child of an open directory file descriptor, invoking
@@ -143,7 +182,11 @@ func enumerateDirectory(
             getattrlistbulk(fd, alPtr, buffer, bufferSize, 0)
         }
         if count == 0 { break }                    // no more entries
-        if count < 0 { errorCount += 1; break }    // EACCES/EIO/volume gone: partial listing, not a clean end
+        if count < 0 {
+            // EACCES/EIO/volume gone: partial listing, not a clean end.
+            if !DatalessPolicy.isPlaceholder(errno) { errorCount += 1 }
+            break
+        }
 
         var entry = buffer
         for _ in 0..<count {
