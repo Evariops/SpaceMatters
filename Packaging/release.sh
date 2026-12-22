@@ -28,11 +28,11 @@ VERSION="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')"
 DMG="SpaceMatters-${VERSION}.dmg"
 
 echo "▸ Building & bundling ${VERSION} with ${DEVELOPER_ID}"
-# bundle.sh signs everything inner→outer (Sparkle helpers, framework, app) and
-# turns on hardened runtime + timestamp for Developer ID identities itself —
-# the stable identity is what makes the Full Disk Access grant persist.
+# bundle.sh signs everything inner→outer (Sparkle helpers, framework, app), with
+# the hardened runtime and, for a Developer ID identity, the secure timestamp.
+# The stable identity is what makes the Full Disk Access grant persist.
 CODESIGN_ID="$DEVELOPER_ID" ./Packaging/bundle.sh release
-codesign --verify --strict --verbose=2 "$APP"
+./Packaging/smoke-test.sh "$APP"
 
 echo "▸ Update archive (Sparkle): notarize app via zip, staple, re-zip"
 ZIP="SpaceMatters-${VERSION}.zip"
