@@ -1,5 +1,21 @@
 import Foundation
 
+extension Int64 {
+    /// The nearest representable value, where `Int64(_: Double)` traps: figures
+    /// read from another tool's output can be anything, "nan" included.
+    init(clamping value: Double) {
+        if value.isNaN {
+            self = 0
+        } else if value >= 0x1p63 {
+            self = .max
+        } else if value < -0x1p63 {
+            self = .min
+        } else {
+            self = Int64(value)
+        }
+    }
+}
+
 enum Format {
     /// Localized decimal separator (thread-safe snapshot; formatting can run on
     /// the main actor or the headless CLI thread).

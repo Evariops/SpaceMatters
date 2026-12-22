@@ -206,8 +206,14 @@ enum ContainerProbe {
     }
 }
 
-// MARK: Queries (Podman JSON)
+// MARK: Queries
 
+/// The two engines answer the same commands with different shapes: Podman's
+/// `--format json` is an API payload (`Id`, `RawSize`, byte counts), Docker's is
+/// the table the CLI prints, one object per row (`ID`, `Size: "4.12GB"`,
+/// `Containers: "2"`). Each has its own decoder below, pinned in tests against
+/// recorded output: reading one with the other's keys does not fail, it yields
+/// empty identifiers and zeroes.
 enum ContainerQueries {
     struct Snapshot {
         var df: [CDFRow] = []
@@ -219,8 +225,31 @@ enum ContainerQueries {
     }
 
     static func fetchAll(_ engine: ContainerEngine) -> Snapshot {
-        Snapshot(df: df(engine), images: images(engine), containers: containers(engine),
-                 volumes: volumes(engine), machineDisk: machineDisk(engine))
+        var snapshot = Snapshot(df: df(engine))
+        switch engine.kind {
+        case .podman:
+            // The verbose table is the only place the engine says what each
+            // image holds alone, and what each volume weighs. It refuses
+            // `--format json` alongside, hence the parsing.
+            let table = VMProbe.capture(engine.executable, ["system", "df", "-v"], timeout: 60) ?? ""
+            snapshot.images = podmanImages(jsonArray(engine, ["images", "--format", "json"]) ?? [],
+                                           unique: parseUniqueSizes(table))
+            snapshot.containers = podmanContainers(
+                jsonArray(engine, ["ps", "-a", "--size", "--format", "json"]) ?? [])
+            snapshot.volumes = podmanVolumes(jsonArray(engine, ["volume", "ls", "--format", "json"]) ?? [],
+                                             usage: parseVolumeUsage(table))
+            snapshot.machineDisk = machineDisk(engine)
+        case .docker:
+            // One call for all three: `images`, `ps` and `volume ls` leave the
+            // columns that matter here at "N/A".
+            let json = VMProbe.capture(
+                engine.executable, ["system", "df", "-v", "--format", "json"], timeout: 60) ?? ""
+            let usage = parseDockerUsage(json)
+            snapshot.images = usage.images
+            snapshot.containers = usage.containers
+            snapshot.volumes = usage.volumes
+        }
+        return snapshot
     }
 
     /// The running machine's disk image, measured on the host.
@@ -264,22 +293,25 @@ enum ContainerQueries {
     }
 
     static func df(_ engine: ContainerEngine) -> [CDFRow] {
-        guard let arr = jsonArray(engine, ["system", "df", "--format", "json"]) else { return [] }
-        return arr.map { m in
+        dfRows(jsonArray(engine, ["system", "df", "--format", "json"]) ?? [])
+    }
+
+    /// Raw byte counts where the engine gives them (Podman), the printed figure
+    /// otherwise: Docker's `Reclaimable` reads "4.403GB (51%)".
+    static func dfRows(_ rows: [[String: Any]]) -> [CDFRow] {
+        rows.map { m in
             CDFRow(
                 type: m["Type"] as? String ?? "",
                 total: int(m["TotalCount"]) ?? int(m["Total"]) ?? 0,
                 active: int(m["Active"]) ?? 0,
-                size: int64(m["RawSize"]),
-                reclaimable: int64(m["RawReclaimable"])
+                size: int64(m["RawSize"] ?? m["Size"]),
+                reclaimable: int64(m["RawReclaimable"] ?? m["Reclaimable"])
             )
         }
     }
 
-    static func images(_ engine: ContainerEngine) -> [CImage] {
-        guard let arr = jsonArray(engine, ["images", "--format", "json"]) else { return [] }
-        let unique = uniqueSizes(engine)
-        return arr.map { m in
+    static func podmanImages(_ rows: [[String: Any]], unique: [String: Int64] = [:]) -> [CImage] {
+        rows.map { m in
             let id = m["Id"] as? String ?? ""
             let (name, origin) = identify(m)
             return CImage(
@@ -292,6 +324,50 @@ enum ContainerQueries {
                 uniqueSize: unique[String(id.prefix(12))]
             )
         }
+    }
+
+    /// Docker's `system df -v --format json`: one object holding three lists.
+    static func parseDockerUsage(_ json: String)
+        -> (images: [CImage], containers: [CContainer], volumes: [CVolume]) {
+        guard let data = json.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return ([], [], []) }
+        func rows(_ key: String) -> [[String: Any]] { root[key] as? [[String: Any]] ?? [] }
+
+        // Docker prints one row per *tag*, so an image tagged twice comes twice
+        // under the same id. It is one image on disk: keep the first name.
+        var seen: Set<String> = []
+        let images = rows("Images").compactMap { m -> CImage? in
+            let id = bareID(m["ID"])
+            guard !id.isEmpty, seen.insert(id).inserted else { return nil }
+            let (name, origin) = identify(m)
+            return CImage(
+                id: id, name: name, size: int64(m["Size"]),
+                inUse: (int(m["Containers"]) ?? 0) > 0,
+                created: printedDate(m["CreatedAt"]),
+                origin: origin,
+                uniqueSize: (m["UniqueSize"] as? String).flatMap(knownSize))
+        }
+        let containers = rows("Containers").map { m in
+            CContainer(
+                id: bareID(m["ID"]),
+                name: m["Names"] as? String ?? "",
+                image: m["Image"] as? String ?? "",
+                status: (m["Status"] as? String) ?? (m["State"] as? String ?? ""),
+                size: int64(m["Size"]))
+        }
+        let volumes = rows("Volumes").map { m in
+            // Links that cannot be read are not "none": call it in use.
+            CVolume(name: m["Name"] as? String ?? "", size: int64(m["Size"]),
+                    inUse: int(m["Links"]).map { $0 > 0 } ?? true)
+        }
+        return (images, containers, volumes)
+    }
+
+    /// `sha256:2534…` → `2534…`: the form every command takes and the rows show.
+    private static func bareID(_ value: Any?) -> String {
+        let id = value as? String ?? ""
+        return id.hasPrefix("sha256:") ? String(id.dropFirst(7)) : id
     }
 
     /// The best name for an image, and where that name came from.
@@ -316,10 +392,11 @@ enum ContainerQueries {
             return (tag, .tagged)
         }
 
-        // Docker's flat form: separate Repository/Tag columns.
+        // Docker's flat form: separate Repository/Tag columns. A tag is a tag;
+        // a repository without one was pulled by digest.
         if let repo = m["Repository"] as? String, repo != "<none>", !repo.isEmpty {
             let tag = m["Tag"] as? String ?? ""
-            return (tag.isEmpty || tag == "<none>" ? repo : "\(repo):\(tag)", .digest)
+            return tag.isEmpty || tag == "<none>" ? (repo, .digest) : ("\(repo):\(tag)", .tagged)
         }
         if let digests = m["RepoDigests"] as? [String],
            let repo = digests.first?.components(separatedBy: "@").first, !repo.isEmpty {
@@ -354,21 +431,13 @@ enum ContainerQueries {
 
     /// Short image id → bytes only that image holds.
     ///
-    /// `podman system df -v` is the only place the engine reports this, and it
-    /// refuses `--format json` alongside `--verbose`, so the table is parsed.
-    /// Read from both ends rather than by column: the first three fields
+    /// Read from `podman system df -v`, from both ends rather than by column: the first three fields
     /// (repository, tag, id) and the last four (size, shared, unique,
     /// containers) are single tokens, while CREATED in between is a human
     /// duration of unpredictable width ("3 weeks", "About a minute"). Any line
     /// that does not fit is skipped — a missing unique size costs a hint, a
     /// misparsed one would misreport what a deletion frees.
-    static func uniqueSizes(_ engine: ContainerEngine) -> [String: Int64] {
-        guard engine.kind == .podman,
-              let out = VMProbe.capture(engine.executable, ["system", "df", "-v"], timeout: 30)
-        else { return [:] }
-        return parseUniqueSizes(out)
-    }
-
+    ///
     /// Internal for tests — the format is podman's and can change under us.
     static func parseUniqueSizes(_ output: String) -> [String: Int64] {
         var result: [String: Int64] = [:]
@@ -389,30 +458,55 @@ enum ContainerQueries {
         return result
     }
 
-    static func containers(_ engine: ContainerEngine) -> [CContainer] {
-        guard let arr = jsonArray(engine, ["ps", "-a", "--size", "--format", "json"]) else { return [] }
-        return arr.map { m in
-            let names = (m["Names"] as? [String]) ?? []
+    /// Volume name → how many containers use it, and its size. The last section
+    /// of the same table; `podman volume ls` reports neither.
+    static func parseVolumeUsage(_ output: String) -> [String: (links: Int, size: Int64)] {
+        var result: [String: (links: Int, size: Int64)] = [:]
+        var inVolumes = false
+        for line in output.split(whereSeparator: \.isNewline) {
+            let text = String(line)
+            if text.contains("space usage:") {
+                inVolumes = text.lowercased().contains("volumes")
+                continue
+            }
+            let fields = text.split(whereSeparator: \.isWhitespace).map(String.init)
+            // The header ("VOLUME NAME  LINKS  SIZE") has no number where every
+            // row has its link count.
+            guard inVolumes, fields.count == 3, let links = Int(fields[1]) else { continue }
+            result[fields[0]] = (links, parseHumanSize(fields[2]))
+        }
+        return result
+    }
+
+    static func podmanContainers(_ rows: [[String: Any]]) -> [CContainer] {
+        rows.map { m in
+            // `rwSize` is the container's own layer, what removing it frees;
+            // `rootFsSize` is its image all over again.
+            let size = m["Size"] as? [String: Any]
             return CContainer(
-                id: m["Id"] as? String ?? (m["ID"] as? String ?? ""),
-                name: names.first ?? (m["Names"] as? String ?? ""),
+                id: m["Id"] as? String ?? "",
+                name: (m["Names"] as? [String])?.first ?? "",
                 image: m["Image"] as? String ?? "",
                 status: (m["Status"] as? String) ?? (m["State"] as? String ?? ""),
-                size: int64(m["Size"]) + int64(m["RwSize"])
+                size: int64(size?["rwSize"])
             )
         }
     }
 
-    static func volumes(_ engine: ContainerEngine) -> [CVolume] {
-        guard let arr = jsonArray(engine, ["volume", "ls", "--format", "json"]) else { return [] }
-        return arr.map { m in
-            CVolume(name: m["Name"] as? String ?? "", size: int64(m["Size"]), inUse: (int(m["Containers"]) ?? 0) > 0)
+    static func podmanVolumes(_ rows: [[String: Any]],
+                              usage: [String: (links: Int, size: Int64)]) -> [CVolume] {
+        rows.map { m in
+            let name = m["Name"] as? String ?? ""
+            return CVolume(name: name, size: usage[name]?.size ?? 0,
+                           inUse: usage[name].map { $0.links > 0 } ?? true)
         }
     }
 
     /// An image's layers (size + the build command that created it), bottom→top.
     static func history(_ engine: ContainerEngine, imageID: String) -> [CLayer] {
-        guard let arr = jsonArray(engine, ["history", imageID, "--format", "json"]) else { return [] }
+        // Docker cuts the commands and rounds the sizes unless told not to.
+        let exact = engine.kind == .docker ? ["--no-trunc", "--human=false"] : []
+        guard let arr = jsonArray(engine, ["history"] + exact + [imageID, "--format", "json"]) else { return [] }
         return arr.reversed().enumerated().map { idx, m in
             CLayer(index: idx, size: int64(m["size"] ?? m["Size"]), command: cleanCommand(m["CreatedBy"] as? String ?? ""))
         }
@@ -424,6 +518,7 @@ enum ContainerQueries {
         // Strip the buildkit/buildah arg prefix like "|3 KEY=v ... /bin/sh -c ".
         if let range = s.range(of: "/bin/sh -c ") { s = String(s[range.upperBound...]) }
         if s.hasPrefix("#(nop) ") { s = String(s.dropFirst(7)) }
+        if s.hasSuffix("# buildkit") { s = String(s.dropLast(10)) }
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -461,7 +556,9 @@ enum ContainerQueries {
         if let n = value as? NSNumber { return n.int64Value }
         if let s = value as? String {
             if let plain = Int64(s) { return plain }
-            return parseHumanSize(s) // docker reports sizes as "1.2GB", "512MB", "0B"
+            // Docker reports sizes as "1.2GB", "0B", and adds what the figure is
+            // out of: "4.403GB (51%)", "3.15MB (virtual 3.15GB)".
+            return parseHumanSize(s.components(separatedBy: " (").first ?? s)
         }
         return 0
     }
@@ -469,16 +566,29 @@ enum ContainerQueries {
     /// Parse a docker-style human size ("1.2GB", "512MB", "0B") to bytes. Decimal
     /// units, matching docker's own output. Returns 0 for anything unrecognised.
     /// Internal (not private) so tests can pin it — it drives the Reclaim button.
-    static func parseHumanSize(_ raw: String) -> Int64 {
+    static func parseHumanSize(_ raw: String) -> Int64 { knownSize(raw) ?? 0 }
+
+    /// Same, telling "0B" from a figure the engine did not give ("N/A").
+    private static func knownSize(_ raw: String) -> Int64? {
         let s = raw.trimmingCharacters(in: .whitespaces)
         let units: [(String, Double)] = [
             ("TB", 1e12), ("GB", 1e9), ("MB", 1e6), ("kB", 1e3), ("KB", 1e3), ("B", 1),
         ]
         for (suffix, mult) in units where s.hasSuffix(suffix) {
             let num = s.dropLast(suffix.count).trimmingCharacters(in: .whitespaces)
-            if let v = Double(num) { return Int64(v * mult) }
+            if let v = Double(num) { return Int64(clamping: (v * mult).rounded()) }
         }
-        return 0
+        return nil
+    }
+
+    /// "2026-12-16 03:08:47 +0000 UTC" — Go's layout, whose zone name repeats
+    /// the offset and is not one `DateFormatter` always knows.
+    static func printedDate(_ value: Any?) -> Date? {
+        guard let text = value as? String else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+        return formatter.date(from: text.split(separator: " ").prefix(3).joined(separator: " "))
     }
 
     private static func date(_ value: Any?) -> Date? {
