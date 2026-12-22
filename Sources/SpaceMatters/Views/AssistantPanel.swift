@@ -137,7 +137,7 @@ private struct AssistantPanel: View {
                          : "The installed skill differs from the one in this version of SpaceMatters — "
                          + "a session will be reading guidance this build has already corrected.")
                         .font(.system(size: 11))
-                        .foregroundStyle(Color(hex: 0xE0915A))
+                        .foregroundStyle(theme.warning)
                         .fixedSize(horizontal: false, vertical: true)
                     if let plan { writtenPaths(plan, registers: false) }
                     HStack(spacing: 8) {

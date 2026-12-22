@@ -20,6 +20,8 @@ import QuartzCore
 /// (interaction chrome, not perf-critical), and (3) carries accessibility.
 struct TreemapView: View {
     @Bindable var controller: ScanController
+    /// Shows why a Move to Trash asked from the map removed nothing.
+    let reportError: (String) -> Void
     @Environment(\.theme) private var theme
     /// Hover lives in its own observable box so a mouse move only re-evaluates
     /// the pill overlay — not this whole body (which would re-diff the
@@ -51,7 +53,8 @@ struct TreemapView: View {
                 highlightVersion: controller.highlightVersion,
                 verdictVersion: controller.verdictVersion,
                 isDark: theme.isDark,
-                onHover: { [hoverModel] in hoverModel.info = $0 }
+                onHover: { [hoverModel] in hoverModel.info = $0 },
+                reportError: reportError
             )
             .overlay(alignment: .bottomLeading) {
                 HoverPill(model: hoverModel)
@@ -82,10 +85,12 @@ private struct TreemapRepresentable: NSViewRepresentable {
     let verdictVersion: Int
     let isDark: Bool
     let onHover: (HoverInfo?) -> Void
+    let reportError: (String) -> Void
 
     func makeNSView(context: Context) -> TreemapNSView {
         let view = TreemapNSView(renderer: renderer)
         view.onHover = onHover
+        view.reportError = reportError
         view.apply(controller: controller, theme: theme, version: version, zoomRoot: zoomRoot,
                    zoomRequestID: zoomRequestID, selection: selection,
                    selectedExt: selectedExt, searchMatchIDs: searchMatchIDs,
@@ -95,6 +100,7 @@ private struct TreemapRepresentable: NSViewRepresentable {
 
     func updateNSView(_ view: TreemapNSView, context: Context) {
         view.onHover = onHover
+        view.reportError = reportError
         view.apply(controller: controller, theme: theme, version: version, zoomRoot: zoomRoot,
                    zoomRequestID: zoomRequestID, selection: selection,
                    selectedExt: selectedExt, searchMatchIDs: searchMatchIDs,
@@ -112,6 +118,7 @@ private struct TreemapRepresentable: NSViewRepresentable {
 /// changes morph instead of jumping.
 final class TreemapNSView: NSView, CALayerDelegate {
     var onHover: ((HoverInfo?) -> Void)?
+    var reportError: ((String) -> Void)?
 
     // Inputs (mirrored from SwiftUI via `apply`).
     private var controller: ScanController?
@@ -154,6 +161,9 @@ final class TreemapNSView: NSView, CALayerDelegate {
     private var lastTargets: [TreemapWorld.TileKey: TileState] = [:]
     private var lastPrevs: [TreemapWorld.TileKey: TileState] = [:]
     private var hovered: TreemapWorld.Tile?
+    /// What the pill shows now, so a refresh that changes nothing stays silent.
+    private var shownHover: HoverInfo?
+    private var hoverRefreshScheduled = false
 
     // Morph clock (structural transitions) + camera animation (navigation fits).
     private var animLink: CADisplayLink?
@@ -361,6 +371,7 @@ final class TreemapNSView: NSView, CALayerDelegate {
         if rootChanged || firstApply {
             // A new scan (or first appearance): fresh world, camera at fit.
             cancelAnimations()
+            fileAttempts.removeAll()
             fitMode = true
             if bounds.width > 1, bounds.height > 1 {
                 let viewAspect = bounds.width / bounds.height
@@ -465,6 +476,8 @@ final class TreemapNSView: NSView, CALayerDelegate {
     /// instances. `morph` pairs each tile with its previous world rect (or its
     /// nearest ancestor's) and animates the transition.
     private func rebuildTiles(morph: Bool) {
+        hovered = nil
+        scheduleHoverRefresh()
         guard let controller, let root = scanRoot, bounds.width > 1, bounds.height > 1,
               camera.rect.width > 0, camera.rect.height > 0 else {
             tiles = []; instances = []; regions = [:]; regionsBuilt = false
@@ -472,7 +485,6 @@ final class TreemapNSView: NSView, CALayerDelegate {
             renderer.upload(instances: [], previous: nil)
             return
         }
-        hovered = nil
         let scale = camera.scale(viewSize: bounds.size)
         let needsRegions = selection != nil
         let result = world.build(root: root, visible: camera.rect, scale: scale,
@@ -480,6 +492,7 @@ final class TreemapNSView: NSView, CALayerDelegate {
             self?.fileTiles(for: node, controller: controller)
         })
         tiles = result.tiles
+        hovered = tileUnderPointer()
         regions = result.regions
         regionsBuilt = needsRegions
         builtRect = camera.rect.insetBy(dx: -camera.rect.width * TreemapWorld.buildMargin,
@@ -492,7 +505,7 @@ final class TreemapNSView: NSView, CALayerDelegate {
         // its colour (the brightness renormalisation stops popping). A tile that
         // didn't exist appears at its final place — no geometric "growth", which
         // overlapped neighbours and read as giant squares during a zoom.
-        let doMorph = morph && !lastTargets.isEmpty && !inLiveResize
+        let doMorph = morph && !lastTargets.isEmpty && !inLiveResize && !prefersReducedMotion
         packInstances()
         var previous: [TileInstance]? = nil
         if doMorph {
@@ -561,9 +574,11 @@ final class TreemapNSView: NSView, CALayerDelegate {
         let scaleDrift = max(scale.sx / builtScale.sx, scale.sy / builtScale.sy)
         let outgrown = !builtRect.contains(camera.rect)
         if outgrown || scaleDrift > 1.3 || scaleDrift < 0.77 {
-            // Morph on zoom-driven rebuilds (LOD splits/merges — the Maps feel);
-            // pan-driven edge fills appear instantly.
-            rebuildTiles(morph: scaleDrift > 1.3 || scaleDrift < 0.77)
+            // Zoom-driven rebuilds morph (LOD splits/merges — the Maps feel). A
+            // pan moves nothing and its edge fills still appear instantly; there
+            // the morph only cross-fades the brightness, whose reference is the
+            // biggest tile in view and may just have left it.
+            rebuildTiles(morph: true)
         }
     }
 
@@ -584,7 +599,9 @@ final class TreemapNSView: NSView, CALayerDelegate {
         for i in 0..<n {
             let s = tileSize(tiles[i])
             sizeScratch[i] = s
-            if s > maxSize { maxSize = s }
+            // An underlay is as big as everything on top of it: measured against
+            // the scan root's, every tile of a zoomed-in folder is equally dark.
+            if s > maxSize, !tiles[i].isUnderlay { maxSize = s }
         }
         let denom = Double(maxSize)
         let highlightName = selectedExt?.displayName
@@ -644,6 +661,7 @@ final class TreemapNSView: NSView, CALayerDelegate {
             }
             return []        // failed/blocked: keep the aggregate block
         }
+        fileAttempts[ObjectIdentifier(node)] = nil
         return items.map {
             FileTileInfo(name: $0.name, size: $0.physical, extName: OutlineRowView.extDisplay($0.name),
                          divergence: $0.divergence)
@@ -789,6 +807,7 @@ final class TreemapNSView: NSView, CALayerDelegate {
         maybeRebuild()
         presentTiles()
         overlayLayer.setNeedsDisplay()
+        scheduleHoverRefresh()
         scheduleFocusDerivation()
     }
 
@@ -814,11 +833,28 @@ final class TreemapNSView: NSView, CALayerDelegate {
     // MARK: Animation clock (camera fits + morphs share one link)
 
     private func animateCamera(to target: CGRect) {
+        // Reduce Motion: arriving is what matters, not the flight.
+        guard !prefersReducedMotion else {
+            landCamera(at: target)
+            presentTiles()
+            return
+        }
         camFrom = camera.rect
         camTo = target
         camStart = -1
         camAnimating = true
+        scheduleHoverRefresh()   // nothing to describe mid-flight
         ensureLink()
+    }
+
+    private func landCamera(at target: CGRect) {
+        camAnimating = false
+        camera.rect = target
+        fitMode = camera.rect == world.worldBounds
+        maybeRebuild()
+        overlayLayer.setNeedsDisplay()
+        scheduleHoverRefresh()
+        scheduleFocusDerivation()
     }
 
     private func startMorph() {
@@ -841,12 +877,7 @@ final class TreemapNSView: NSView, CALayerDelegate {
             let t = min(1, (link.timestamp - camStart) / Self.camDuration)
             camera.rect = interpolatedViewport(easeInOut(t))
             if t >= 1 {
-                camAnimating = false
-                camera.rect = camTo
-                fitMode = camera.rect == world.worldBounds
-                maybeRebuild()
-                overlayLayer.setNeedsDisplay()
-                scheduleFocusDerivation()
+                landCamera(at: camTo)
             } else {
                 active = true
             }
@@ -988,18 +1019,39 @@ final class TreemapNSView: NSView, CALayerDelegate {
         guard !camAnimating else { return }   // ignore hover while the camera flies
         let p = convert(event.locationInWindow, from: nil)
         let hit = tileAt(p)
-        if hit?.rect != hovered?.rect {
-            hovered = hit
-            overlayLayer.setNeedsDisplay()
-            onHover?(hit.map(hoverInfo(for:)))
+        if hit?.rect != hovered?.rect { setHover(hit) }
+    }
+
+    override func mouseExited(with event: NSEvent) { setHover(nil) }
+
+    private func setHover(_ hit: TreemapWorld.Tile?) {
+        guard hit != nil || hovered != nil || shownHover != nil else { return }
+        hovered = hit
+        overlayLayer.setNeedsDisplay()
+        let info = hit.map(hoverInfo(for:))
+        guard info != shownHover else { return }
+        shownHover = info
+        onHover?(info)
+    }
+
+    /// The map can change under a still pointer (wheel zoom, live refresh, a
+    /// deletion), and AppKit only reports pointers that move: look again. Deferred
+    /// because a rebuild runs inside SwiftUI's own update, where the pill's state
+    /// must not be written.
+    private func scheduleHoverRefresh() {
+        guard !hoverRefreshScheduled else { return }
+        hoverRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.hoverRefreshScheduled = false
+            self.setHover(self.tileUnderPointer())
         }
     }
 
-    override func mouseExited(with event: NSEvent) {
-        guard hovered != nil else { return }
-        hovered = nil
-        overlayLayer.setNeedsDisplay()
-        onHover?(nil)
+    private func tileUnderPointer() -> TreemapWorld.Tile? {
+        guard let window, window.isKeyWindow, !camAnimating else { return nil }
+        let p = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        return bounds.contains(p) ? tileAt(p) : nil
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -1030,14 +1082,18 @@ final class TreemapNSView: NSView, CALayerDelegate {
     private func hoverInfo(for tile: TreemapWorld.Tile) -> HoverInfo {
         if let file = tile.file {
             return HoverInfo(title: file.name, isDirectory: false,
-                             sizeText: Self.sizeText(onDisk: file.size, divergence: file.divergence))
+                             sizeText: Self.sizeText(onDisk: file.size, divergence: file.divergence),
+                             typeName: mapTypeName(file: file, node: tile.node, isFileBlock: false))
         }
         let node = tile.node
         let divergence = tile.isFileBlock ? nil : node.divergence
-        return HoverInfo(title: hoverPath(node), isDirectory: node.isDirectory,
+        // A files block is a part of the folder, and its size only that part's.
+        return HoverInfo(title: tile.isFileBlock ? "Files in \(hoverPath(node))" : hoverPath(node),
+                         isDirectory: node.isDirectory && !tile.isFileBlock,
                          sizeText: Self.sizeText(
                             onDisk: tile.isFileBlock ? node.directFilesPhysical : node.sizeOnDisk,
                             divergence: divergence),
+                         typeName: mapTypeName(file: nil, node: node, isFileBlock: tile.isFileBlock),
                          verdict: controller?.verdict(for: node))
     }
 
@@ -1069,7 +1125,9 @@ final class TreemapNSView: NSView, CALayerDelegate {
         if let file = tile.file {
             MapContextMenu.addFileItems(menu, fileName: file.name, node: tile.node, controller: controller)
         } else {
-            MapContextMenu.addDirectoryItems(menu, node: tile.node, controller: controller)
+            MapContextMenu.addDirectoryItems(menu, node: tile.node, controller: controller,
+                                             standsForFolder: !tile.isFileBlock,
+                                             reportError: { [weak self] in self?.reportError?($0) })
         }
         return menu.numberOfItems > 0 ? menu : nil
     }

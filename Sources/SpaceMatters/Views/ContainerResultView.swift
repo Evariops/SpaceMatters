@@ -130,6 +130,7 @@ struct ContainerResultView: View {
                 Image(systemName: isDark ? "sun.max.fill" : "moon.fill")
             }
             .buttonStyle(.plain).foregroundStyle(theme.textSecondary)
+            .accessibilityLabel(isDark ? "Switch to light theme" : "Switch to dark theme")
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
         .background(theme.panelBackground)
@@ -173,14 +174,14 @@ struct ContainerResultView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(Capsule().fill(Color(hex: 0xE0915A)))
+                    .background(Capsule().fill(theme.warningFill))
             }
             .buttonStyle(.plain)
             .disabled(controller.runningAction != nil)
             .opacity(controller.runningAction != nil ? 0.5 : 1)
 
             Text(trimFootnote(disk))
-                .font(.system(size: 9)).foregroundStyle(theme.textSecondary.opacity(0.8))
+                .font(.system(size: 9)).foregroundStyle(theme.textSecondary)
                 .lineLimit(2).fixedSize(horizontal: false, vertical: true)
         }
         .frame(width: 170, alignment: .leading)
@@ -229,16 +230,17 @@ struct ContainerResultView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(Capsule().fill(Color(hex: 0xE0915A)))
+                        .background(Capsule().fill(theme.warningFill))
                 }
                 .buttonStyle(.plain)
                 .disabled(controller.runningAction != nil)
                 .opacity(controller.runningAction != nil ? 0.5 : 1)
+                .accessibilityLabel("Reclaim unused \(title.lowercased())")
                 Text("\(Format.bytes(reclaimable)) reclaimable")
-                    .font(.system(size: 9)).foregroundStyle(theme.textSecondary.opacity(0.8))
+                    .font(.system(size: 9)).foregroundStyle(theme.textSecondary)
             } else {
                 Text("nothing unused to reclaim")
-                    .font(.system(size: 10)).foregroundStyle(theme.textSecondary.opacity(0.7))
+                    .font(.system(size: 10)).foregroundStyle(theme.textSecondary)
             }
         }
         .frame(width: 150, alignment: .leading)
@@ -327,10 +329,10 @@ struct ContainerResultView: View {
     private func sectionHeader(_ title: String, count: Int, note: String? = nil) -> some View {
         HStack(spacing: 6) {
             Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.textSecondary)
-            Text("\(count)").font(.system(size: 10).monospacedDigit()).foregroundStyle(theme.textSecondary.opacity(0.7))
+            Text("\(count)").font(.system(size: 10).monospacedDigit()).foregroundStyle(theme.textSecondary)
             if let note {
                 Text(note)
-                    .font(.system(size: 9)).foregroundStyle(theme.textSecondary.opacity(0.6))
+                    .font(.system(size: 9)).foregroundStyle(theme.textSecondary)
                     .lineLimit(1).truncationMode(.tail)
             }
             Spacer()
@@ -349,21 +351,21 @@ struct ContainerResultView: View {
     /// carries the one genuine surprise: nothing-references-it includes tagged
     /// images the user pulled on purpose, which the list shows as `unused` too.
     private func pruneAlert(_ kind: PruneKind) -> Alert {
-        let (title, detail, action): (String, String, () -> Void) = {
+        let (title, row, detail, action): (String, CDFRow?, String, () -> Void) = {
             switch kind {
             case .images:
-                return ("Remove every unused image?",
+                return ("Remove every unused image?", controller.imagesRow,
                         "Unused means no container references it — including tagged images you "
                         + "pulled deliberately. Anything a container uses, running or stopped, is "
                         + "left alone. Re-pulling needs network access.",
                         controller.pruneImages)
             case .containers:
-                return ("Remove every stopped container?",
+                return ("Remove every stopped container?", controller.containersRow,
                         "Running containers are left alone. A stopped container's writable layer "
                         + "goes with it — named volumes do not.",
                         controller.pruneContainers)
             case .volumes:
-                return ("Remove every unused volume?",
+                return ("Remove every unused volume?", controller.volumesRow,
                         "Unused means no container references it. Volume contents are data, not a "
                         + "cache: nothing regenerates them.",
                         controller.pruneVolumes)
@@ -371,18 +373,26 @@ struct ContainerResultView: View {
         }()
         return Alert(
             title: Text(title),
-            message: Text(detail + "\n\nThis can't be undone."),
+            message: Text(pruneScope(row) + detail + "\n\nThis can't be undone."),
             primaryButton: .destructive(Text("Remove unused"), action: action),
             secondaryButton: .cancel()
         )
     }
 
+    /// How much a prune is about to take, as the engine last counted it.
+    private func pruneScope(_ row: CDFRow?) -> String {
+        guard let row, row.total > row.active else { return "" }
+        return "\(row.total - row.active) of \(row.total), \(Format.bytes(row.reclaimable)) reclaimable.\n\n"
+    }
+
     private func removeAlert(_ image: CImage) -> Alert {
         // `rmi` is deliberately not forced: on an in-use image the engine
         // refuses instead of tearing down the containers that use it.
+        let shared = image.sharesMostOfItsBytes
+            ? image.uniqueSize.map { " Other images hold most of its layers: this frees \(Format.bytes($0))." } ?? "" : ""
         let message = image.inUse
             ? "“\(image.name)” is used by at least one container, so \(controller.engineName) will refuse to delete it. Remove those containers first."
-            : "“\(image.name)” (\(Format.bytes(image.size))) will be deleted."
+            : "“\(image.name)” (\(Format.bytes(image.size))) will be deleted.\(shared)"
         return Alert(
             title: Text("Remove image?"),
             message: Text(message),
@@ -404,6 +414,13 @@ private struct ImageGroupRow: View {
     @State private var hovering = false
 
     var body: some View {
+        Button(action: onToggle) { label }
+            .buttonStyle(RowButtonStyle())
+            .onHover { hovering = $0 }
+            .accessibilityValue(isExpanded ? "expanded" : "collapsed")
+    }
+
+    private var label: some View {
         HStack(spacing: 6) {
             Image(systemName: "chevron.right")
                 .rotationEffect(.degrees(isExpanded ? 90 : 0))
@@ -418,16 +435,16 @@ private struct ImageGroupRow: View {
                     .font(.system(size: 12, weight: .medium)).foregroundStyle(theme.textPrimary)
                     .lineLimit(1).truncationMode(.middle)
                 Text(subtitle)
-                    .font(.system(size: 9)).foregroundStyle(theme.textSecondary.opacity(0.8))
+                    .font(.system(size: 9)).foregroundStyle(theme.textSecondary)
             }
 
             Spacer(minLength: 8)
 
             if group.unusedCount > 0 {
                 Text("\(group.unusedCount) unused")
-                    .font(.system(size: 9, weight: .bold)).foregroundStyle(Color(hex: 0xE0915A))
+                    .font(.system(size: 9, weight: .bold)).foregroundStyle(theme.warning)
                     .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(Capsule().fill(Color(hex: 0xE0915A).opacity(0.18)))
+                    .background(Capsule().fill(theme.badgeFill(theme.warning)))
             }
 
             GeometryReader { geo in
@@ -447,8 +464,6 @@ private struct ImageGroupRow: View {
         .padding(.horizontal, 10).padding(.vertical, 5)
         .background(hovering ? theme.rowHover : .clear)
         .contentShape(Rectangle())
-        .onTapGesture(perform: onToggle)
-        .onHover { hovering = $0 }
     }
 
     /// Says what the group is made of, leading with the part that is reclaimable
@@ -474,11 +489,27 @@ private struct ImageRow: View {
     @State private var hovering = false
 
     var body: some View {
+        Button(action: onToggle) { label }
+            .buttonStyle(RowButtonStyle())
+            .onHover { hovering = $0 }
+            .accessibilityValue(isExpanded ? "expanded" : "collapsed")
+            .help(image.origin == .superseded
+                  ? "This image used to carry \(image.name). A newer build or pull took the tag."
+                  : image.name)
+            .contextMenu {
+                Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(image.id, forType: .string) } label: {
+                    Label("Copy Image ID", systemImage: "doc.on.doc")
+                }
+                Button(role: .destructive, action: onRemove) { Label("Remove Image", systemImage: "trash") }
+            }
+    }
+
+    private var label: some View {
         HStack(spacing: 6) {
             Image(systemName: "chevron.right")
                 .rotationEffect(.degrees(isExpanded ? 90 : 0))
                 .foregroundStyle(theme.textSecondary).font(.system(size: 9, weight: .bold))
-                .frame(width: 12).contentShape(Rectangle()).onTapGesture(perform: onToggle)
+                .frame(width: 12)
 
             Image(systemName: "shippingbox.fill")
                 .foregroundStyle(image.inUse ? theme.accent : theme.textSecondary).font(.system(size: 11)).frame(width: 14)
@@ -498,16 +529,16 @@ private struct ImageRow: View {
                     }
                 }
                 Text(caption)
-                    .font(.system(size: 9).monospaced()).foregroundStyle(theme.textSecondary.opacity(0.7))
+                    .font(.system(size: 9).monospaced()).foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
             }
 
             Spacer(minLength: 8)
 
             if !image.inUse {
-                Text("unused").font(.system(size: 9, weight: .bold)).foregroundStyle(Color(hex: 0xE0915A))
+                Text("unused").font(.system(size: 9, weight: .bold)).foregroundStyle(theme.warning)
                     .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(Capsule().fill(Color(hex: 0xE0915A).opacity(0.18)))
+                    .background(Capsule().fill(theme.badgeFill(theme.warning)))
             }
 
             GeometryReader { geo in
@@ -527,7 +558,7 @@ private struct ImageRow: View {
                 if image.sharesMostOfItsBytes, let unique = image.uniqueSize {
                     Text("\(Format.bytes(unique)) alone")
                         .font(.system(size: 8).monospacedDigit())
-                        .foregroundStyle(theme.textSecondary.opacity(0.7))
+                        .foregroundStyle(theme.textSecondary)
                 }
             }
             .frame(width: 76, alignment: .trailing)
@@ -535,17 +566,6 @@ private struct ImageRow: View {
         .padding(.leading, 10 + indent).padding(.trailing, 10).padding(.vertical, 4)
         .background(hovering ? theme.rowHover : .clear)
         .contentShape(Rectangle())
-        .onTapGesture(perform: onToggle)
-        .onHover { hovering = $0 }
-        .help(image.origin == .superseded
-              ? "This image used to carry \(image.name). A newer build or pull took the tag."
-              : image.name)
-        .contextMenu {
-            Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(image.id, forType: .string) } label: {
-                Label("Copy Image ID", systemImage: "doc.on.doc")
-            }
-            Button(role: .destructive, action: onRemove) { Label("Remove Image", systemImage: "trash") }
-        }
     }
 
     /// The id, plus the age that tells two otherwise identical rebuilds apart —
@@ -579,7 +599,7 @@ private struct LayerRow: View {
             .frame(width: 60, height: 4)
 
             Text(Format.bytes(layer.size))
-                .font(.system(size: 10).monospacedDigit()).foregroundStyle(theme.textSecondary.opacity(0.8))
+                .font(.system(size: 10).monospacedDigit()).foregroundStyle(theme.textSecondary)
                 .frame(width: 60, alignment: .trailing)
         }
         .padding(.leading, 42).padding(.trailing, 10).padding(.vertical, 2)
@@ -591,10 +611,14 @@ private struct ContainerRow: View {
     @Environment(\.theme) private var theme
     var body: some View {
         HStack(spacing: 8) {
-            Circle().fill(container.running ? Color(hex: 0x3FB950) : theme.textSecondary).frame(width: 7, height: 7)
+            // Full or hollow, green or grey, and spelled out in the caption.
+            Image(systemName: container.running ? "circle.fill" : "circle")
+                .font(.system(size: 7))
+                .foregroundStyle(container.running ? theme.verdictColor(.safe) : theme.textSecondary)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 0) {
                 Text(container.name).font(.system(size: 12)).foregroundStyle(theme.textPrimary).lineLimit(1)
-                Text(container.image).font(.system(size: 9)).foregroundStyle(theme.textSecondary.opacity(0.7)).lineLimit(1)
+                Text("\(container.running ? "Running" : "Stopped") · \(container.image)").font(.system(size: 9)).foregroundStyle(theme.textSecondary).lineLimit(1)
             }
             Spacer()
             if container.size > 0 {

@@ -9,7 +9,8 @@ struct DirectoryListView: View {
     let controller: ScanController
     @Environment(\.theme) private var theme
 
-    @State private var pendingDelete: ScanController.OutlineRow?
+    @State private var pendingDelete: ScanController.DeletionTarget?
+    @State private var pendingTrash: [ScanController.DeletionTarget]?
     @State private var deleteError: String?
     @State private var quickLookURL: URL?
 
@@ -32,16 +33,26 @@ struct DirectoryListView: View {
             theme: theme,
             version: controller.version,
             requestDelete: { pendingDelete = $0 },
+            requestTrash: { pendingTrash = $0 },
             reportError: { deleteError = $0 },
             quickLook: { quickLookURL = $0 }
         )
         .background(theme.panelBackground)
         .quickLookPreview($quickLookURL)
-        .alert("Delete permanently?", isPresented: deleteAlert, presenting: pendingDelete) { row in
-            Button("Delete", role: .destructive) { performDelete(row) }
+        .alert("Delete permanently?", isPresented: deleteAlert, presenting: pendingDelete) { target in
+            Button("Delete", role: .destructive) { performDelete(target) }
             Button("Cancel", role: .cancel) { pendingDelete = nil }
-        } message: { row in
-            Text("“\(name(of: row))” will be deleted immediately. This can't be undone.")
+        } message: { target in
+            Text(verbatim: "\(target.path)\n\n\(Format.bytes(target.bytes)) will be deleted immediately. This can't be undone.")
+        }
+        .alert("Move to the Trash?", isPresented: trashAlert, presenting: pendingTrash) { targets in
+            Button("Move to Trash", role: .destructive) {
+                pendingTrash = nil
+                TrashAction.run(targets, controller: controller, report: { deleteError = $0 })
+            }
+            Button("Cancel", role: .cancel) { pendingTrash = nil }
+        } message: { targets in
+            Text(verbatim: "\(BulkDeletion.summary(targets)) will be moved to the Trash.")
         }
         .alert("Couldn't delete", isPresented: errorAlert, presenting: deleteError) { _ in
             Button("OK", role: .cancel) { deleteError = nil }
@@ -58,24 +69,13 @@ struct DirectoryListView: View {
         Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
     }
 
-    private func performDelete(_ row: ScanController.OutlineRow) {
-        let label = name(of: row)
-        pendingDelete = nil
-        Task {
-            let ok: Bool
-            switch row.kind {
-            case .directory(let node): ok = await controller.remove(directory: node, permanently: true)
-            case .file(let file, let parent): ok = await controller.remove(file: file, parent: parent, permanently: true)
-            }
-            if !ok { deleteError = "“\(label)” couldn't be deleted. It may be locked, protected, or already gone." }
-        }
+    private var trashAlert: Binding<Bool> {
+        Binding(get: { pendingTrash != nil }, set: { if !$0 { pendingTrash = nil } })
     }
 
-    private func name(of row: ScanController.OutlineRow) -> String {
-        switch row.kind {
-        case .directory(let node): return node.name
-        case .file(let file, _): return file.name
-        }
+    private func performDelete(_ target: ScanController.DeletionTarget) {
+        pendingDelete = nil
+        Task { deleteError = await controller.remove(target, permanently: true).problem }
     }
 }
 
@@ -152,7 +152,7 @@ struct OutlineRowView: View {
             // the outline is scanned vertically, and a tinted icon reads down a
             // long list where a trailing chip does not.
             Image(systemName: isDirectory ? "folder.fill" : "doc.fill")
-                .foregroundStyle(verdict.map { Color($0.verdict.tint) }
+                .foregroundStyle(verdict.map { theme.verdictColor($0.verdict) }
                                  ?? (isDirectory ? theme.accent : theme.color(forHashable: colorKey)))
                 .font(.system(size: 11))
                 .frame(width: 14)
@@ -162,6 +162,13 @@ struct OutlineRowView: View {
                 .foregroundStyle(isDirectory ? theme.textPrimary : theme.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+
+            // The same verdict as a shape, for whoever the tint says nothing to.
+            if let verdict {
+                Image(systemName: verdict.verdict.symbol)
+                    .font(.system(size: 9))
+                    .foregroundStyle(theme.verdictColor(verdict.verdict))
+            }
 
             if isDirty {
                 Circle()
@@ -207,7 +214,17 @@ struct OutlineRowView: View {
         .background(rowBackground)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(isDirectory ? "Folder" : "File") \(displayName), \(Format.bytes(size))")
+        .accessibilityValue(spokenState)
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    /// Everything the row only draws: fold state, verdict, pending change.
+    private var spokenState: String {
+        var parts: [String] = []
+        if row.isExpandable { parts.append(row.isExpanded ? "expanded" : "collapsed") }
+        if let verdict { parts.append("\(verdict.verdict.label), \(verdict.reason)") }
+        if isDirty { parts.append("changed on disk") }
+        return parts.joined(separator: ", ")
     }
 
     private var rowBackground: Color {

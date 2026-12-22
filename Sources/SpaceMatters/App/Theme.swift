@@ -5,14 +5,23 @@ import SwiftUI
 struct Theme {
     var isDark: Bool
 
-    var windowBackground: Color { isDark ? Color(hex: 0x0E1116) : Color(hex: 0xF6F7F9) }
-    var panelBackground: Color  { isDark ? Color(hex: 0x161A21) : Color(hex: 0xFFFFFF) }
+    private var palette: ThemePalette { ThemePalette(isDark: isDark) }
+
+    var windowBackground: Color { Color(hex: palette.window) }
+    var panelBackground: Color  { Color(hex: palette.panel) }
     var rowHover: Color         { isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.04) }
-    var rowSelected: Color      { accent.opacity(isDark ? 0.28 : 0.18) }
+    var rowSelected: Color      { accent.opacity(palette.rowSelectedOpacity) }
     var separator: Color        { isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.10) }
-    var textPrimary: Color      { isDark ? Color(hex: 0xE8ECF2) : Color(hex: 0x1B1F24) }
-    var textSecondary: Color    { isDark ? Color(hex: 0x9AA4B2) : Color(hex: 0x5B6470) }
-    var accent: Color           { Color(hex: 0x4C8DFF) }
+    var textPrimary: Color      { Color(hex: palette.textPrimary) }
+    var textSecondary: Color    { Color(hex: palette.textSecondary) }
+    /// Blue for text, icons and outlines. Behind a white label, `accentFill`.
+    var accent: Color           { Color(hex: palette.accent) }
+    var accentFill: Color       { Color(hex: ThemePalette.accentFill) }
+    /// Orange for text and icons. Behind a white label, `warningFill`.
+    var warning: Color          { Color(hex: palette.warning) }
+    var warningFill: Color      { Color(hex: ThemePalette.warningFill) }
+    func verdictColor(_ verdict: Verdict) -> Color { Color(hex: palette.verdict(verdict)) }
+    func badgeFill(_ color: Color) -> Color { color.opacity(ThemePalette.badgeOpacity) }
     var barTrack: Color         { isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.06) }
     var treemapBackground: Color { isDark ? Color(hex: 0x0A0C10) : Color(hex: 0xEAECEF) }
     var treemapBorder: Color    { isDark ? Color.black.opacity(0.45) : Color.white.opacity(0.55) }

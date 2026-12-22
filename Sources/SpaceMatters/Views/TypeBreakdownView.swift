@@ -21,9 +21,11 @@ struct TypeBreakdownView: View {
                     .buttonStyle(.plain)
                 }
                 Spacer()
-                Text("\(rows.count)")
+                Text(rows.count < ScanController.typeRowLimit ? "\(rows.count)" : "\(ScanController.typeRowLimit) largest")
                     .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(theme.textSecondary)
+                    .help(rows.count < ScanController.typeRowLimit ? ""
+                          : "Only the \(ScanController.typeRowLimit) types that take the most space are listed.")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -58,6 +60,15 @@ private struct TypeRow: View {
     }
 
     var body: some View {
+        Button(action: onTap) { label }
+            .buttonStyle(RowButtonStyle())
+            .onHover { hovering = $0 }
+            .accessibilityLabel("\(row.name), \(Format.bytes(row.physical)), \(Format.count(row.count)) files")
+            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            .accessibilityHint("Filter the treemap by this file type")
+    }
+
+    private var label: some View {
         HStack(spacing: 8) {
             RoundedRectangle(cornerRadius: 2)
                 .fill(theme.color(forHashable: row.name))
@@ -89,18 +100,12 @@ private struct TypeRow: View {
 
             Text(Format.count(row.count))
                 .font(.system(size: 10).monospacedDigit())
-                .foregroundStyle(theme.textSecondary.opacity(0.7))
+                .foregroundStyle(theme.textSecondary)
                 .frame(width: 56, alignment: .trailing)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .background(isSelected ? theme.rowSelected : (hovering ? theme.rowHover : .clear))
         .contentShape(Rectangle())
-        .onTapGesture(perform: onTap)
-        .onHover { hovering = $0 }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(row.name), \(Format.bytes(row.physical)), \(Format.count(row.count)) files")
-        .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)
-        .accessibilityHint("Filter the treemap by this file type")
     }
 }

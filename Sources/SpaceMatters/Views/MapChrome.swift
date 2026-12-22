@@ -19,6 +19,9 @@ struct HoverInfo: Equatable {
     let title: String
     let isDirectory: Bool
     let sizeText: String
+    /// The type the tile's hue stands for, spelled out: 16 hues cannot tell every
+    /// extension apart, and not everyone can tell the hues apart.
+    var typeName: String?
     /// An assistant's verdict on this folder (SPEC-14 §3.5). Carried here so the
     /// reason travels with the colour: a tint alone is not an argument for
     /// deleting something.
@@ -39,7 +42,7 @@ struct HoverPill: View {
     var body: some View {
         if let hover = model.info {
             HoverLabel(title: hover.title, isDirectory: hover.isDirectory,
-                       sizeText: hover.sizeText, verdict: hover.verdict)
+                       sizeText: hover.sizeText, typeName: hover.typeName, verdict: hover.verdict)
                 .padding(8).allowsHitTesting(false)
         }
     }
@@ -49,6 +52,7 @@ private struct HoverLabel: View {
     let title: String
     let isDirectory: Bool
     let sizeText: String
+    var typeName: String?
     var verdict: VerdictNote?
     @Environment(\.theme) private var theme
 
@@ -61,14 +65,14 @@ private struct HoverLabel: View {
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.head)
-                Text(sizeText)
+                Text(typeName.map { "\(sizeText) · \($0)" } ?? sizeText)
                     .foregroundStyle(theme.textSecondary)
             }
             if let verdict {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Circle()
-                        .fill(Color(verdict.verdict.tint))
-                        .frame(width: 7, height: 7)
+                    Image(systemName: verdict.verdict.symbol)
+                        .font(.system(size: 9))
+                        .foregroundStyle(theme.verdictColor(verdict.verdict))
                     Text(verdict.verdict.label)
                         .foregroundStyle(theme.textPrimary)
                     // The model's sentence, not just its colour — the reason is
@@ -91,12 +95,31 @@ private struct HoverLabel: View {
     }
 }
 
-extension Color {
-    /// The verdict tints are defined once, in sRGB, next to the verdicts
-    /// themselves — the map and the chrome must agree.
-    init(_ tint: SIMD3<Float>) {
-        self.init(.sRGB, red: Double(tint.x), green: Double(tint.y), blue: Double(tint.z))
+extension Verdict {
+    /// The verdict as a shape, wherever the chrome shows its colour: the two hues
+    /// that matter most here, green and orange, are the ones most often confused.
+    var symbol: String {
+        switch self {
+        case .safe: return "checkmark.circle.fill"
+        case .review: return "questionmark.circle.fill"
+        case .keep: return "lock.fill"
+        }
     }
+}
+
+/// What a tile's hue means, in words, for the hover pill. A folder is coloured
+/// by the files directly in it, not by everything underneath, and says so.
+func mapTypeName(file: FileTileInfo?, node: FSNode, isFileBlock: Bool) -> String? {
+    if let file { return file.extName }
+    guard node.directFileCount > 0 else { return nil }
+    let ext = node.dominantExt.displayName
+    return isFileBlock ? "mostly \(ext)" : "own files mostly \(ext)"
+}
+
+/// The system's Reduce Motion setting, read each time an animation would start,
+/// so that changing it takes effect at once.
+@MainActor var prefersReducedMotion: Bool {
+    NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 }
 
 /// Shown when a Metal renderer can't initialise — no GPU device (a VM without
@@ -150,8 +173,12 @@ enum MapContextMenu {
         menu.addItem(ClosureMenuItem(title: "Copy Path", symbol: "doc.on.doc") { controller.copyPath(path) })
     }
 
-    /// Items for a directory (or its own-files block) tile/arc.
-    static func addDirectoryItems(_ menu: NSMenu, node: FSNode, controller: ScanController) {
+    /// Items for a directory tile/arc. `standsForFolder` is false where the shape
+    /// under the pointer is only a part of `node` (its loose files, the merged
+    /// tail of a ring, the hub of the wheel): deleting from there would take far
+    /// more than what was clicked, so it is not offered.
+    static func addDirectoryItems(_ menu: NSMenu, node: FSNode, controller: ScanController,
+                                  standsForFolder: Bool, reportError: @escaping (String) -> Void) {
         if node.isDirectory {
             menu.addItem(ClosureMenuItem(title: "Zoom In", symbol: "plus.magnifyingglass") { controller.zoom(into: node) })
         }
@@ -164,10 +191,14 @@ enum MapContextMenu {
             menu.addItem(ClosureMenuItem(title: "Reveal in Finder", symbol: "folder") { controller.revealInFinder(path) })
             menu.addItem(ClosureMenuItem(title: "Copy Path", symbol: "doc.on.doc") { controller.copyPath(path) })
             menu.addItem(.separator())
-            let trash = ClosureMenuItem(title: "Move to Trash", symbol: "trash") {
-                Task { _ = await controller.remove(directory: node, permanently: false) }
+            // Resolved now, not on click: the item says what it will delete, and
+            // the tree may have been refreshed under the open menu.
+            let target = standsForFolder ? controller.deletionTarget(directory: node) : nil
+            let title = target.map { "Move “\($0.name)” to Trash (\(Format.bytes($0.bytes)))" } ?? "Move to Trash"
+            let trash = ClosureMenuItem(title: title, symbol: "trash") {
+                if let target { TrashAction.run([target], controller: controller, report: reportError) }
             }
-            trash.isEnabled = !controller.isScanning
+            trash.isEnabled = target != nil && !controller.isScanning
             menu.addItem(trash)
         } else {
             menu.addItem(ClosureMenuItem(title: "Copy Path (in VM)", symbol: "doc.on.doc") { controller.copyPath(path) })

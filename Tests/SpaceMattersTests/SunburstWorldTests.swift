@@ -278,4 +278,79 @@ import Foundation
             }
         }
     }
+
+    // Same rule as the treemap: an empty listing is not an answer, and a listing
+    // is re-read when the data moves, not when the file count does.
+    @Test func fileArcsFollowTheData() {
+        let (root, _, _, _, _) = makeTree()
+        let world = SunburstWorld()
+        func drawn(_ listing: [FileTileInfo]) -> [String] {
+            world.build(root: root, visible: world.worldBounds, scale: 50, needsSpans: false,
+                        files: { node in node === root ? listing : [] })
+                .arcs.compactMap { $0.file?.name }
+        }
+        world.sync(root: root, version: 1)
+        #expect(drawn([]).isEmpty)
+        #expect(drawn([FileTileInfo(name: "old.log", size: 100, extName: ".log")]) == ["old.log"])
+        world.sync(root: root, version: 2)
+        #expect(drawn([FileTileInfo(name: "new.iso", size: 100, extName: ".iso")]) == ["new.iso"])
+    }
+
+    // A folder that grows a little keeps its place in the ring (ε), which may be
+    // after siblings too small to draw: it gets its own arc there, and the ring
+    // still closes around it.
+    @Test func grownFolderLeavesTheTail() {
+        let root = FSNode(name: "root", parent: nil)
+        let big = FSNode(name: "big", parent: root)
+        big.aggPhysical.store(10_000, ordering: .relaxed)
+        let tiny = (0..<60).map { i in
+            let node = FSNode(name: "t\(i)", parent: root)
+            node.aggPhysical.store(1, ordering: .relaxed)
+            return node
+        }
+        root.finishScan(children: [big] + tiny, filesLogical: 0, filesPhysical: 0, fileCount: 0)
+        root.aggPhysical.store(10_060, ordering: .relaxed)
+        let world = SunburstWorld()
+        world.sync(root: root, version: 1)
+        let before = build(world, root: root).arcs.filter { $0.depth == 0 }
+        #expect(before.count == 2 && before[1].isTail && before[1].tailBytes == 60)
+
+        let grown = tiny[30]
+        grown.aggPhysical.store(151, ordering: .relaxed)
+        root.aggPhysical.store(10_210, ordering: .relaxed)
+        world.sync(root: root, version: 2)
+        let ring = build(world, root: root).arcs.filter { $0.depth == 0 }
+        let arc = ring.first { $0.node === grown && !$0.isTail }
+        #expect(arc != nil)
+        if let arc { #expect(abs((arc.a1 - arc.a0) / twoPi - 151.0 / 10_210) < 1e-9) }
+        for i in 1..<ring.count { #expect(abs(ring[i].a0 - ring[i - 1].a1) < 1e-9) }
+        #expect(abs(ring.last!.a1 - (SunburstWorld.startAngle + twoPi)) < 1e-9)
+        #expect(ring.filter(\.isTail).reduce(0) { $0 + $1.tailBytes } == 59)
+        #expect(Set(ring.map(SunburstWorld.ArcKey.init)).count == ring.count)
+    }
+
+    @Test func deletedSubtreeIsReleased() {
+        let (root, a, _, _, _) = makeTree()
+        let world = SunburstWorld()
+        weak var gone: FSNode?
+        do {
+            let doomed = FSNode(name: "doomed", parent: a)
+            let inside = FSNode(name: "inside", parent: doomed)
+            inside.aggPhysical.store(600, ordering: .relaxed)
+            doomed.finishScan(children: [inside], filesLogical: 0, filesPhysical: 0, fileCount: 0)
+            doomed.aggPhysical.store(600, ordering: .relaxed)
+            a.finishScan(children: [doomed], filesLogical: 0, filesPhysical: 0, fileCount: 0)
+            gone = inside
+            world.sync(root: root, version: 1)
+            #expect(build(world, root: root).arcs.contains { $0.node === inside })
+            a.removeChild(doomed)
+        }
+        #expect(gone != nil)   // still held by the layout of the version on screen
+        a.aggPhysical.store(0, ordering: .relaxed)
+        root.aggPhysical.store(400, ordering: .relaxed)
+        world.sync(root: root, version: 2)
+        _ = build(world, root: root)
+        let released = gone == nil   // a plain Bool: printing a survivor would read its freed parent
+        #expect(released)
+    }
 }
