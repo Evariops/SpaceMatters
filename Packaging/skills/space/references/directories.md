@@ -9,18 +9,20 @@ that matters.
 
 | Path | What it is | Cost of deleting |
 |---|---|---|
-| `~/Library/Caches/Homebrew`, `~/Library/Caches/homebrew` | Downloaded bottles and casks | Re-download. `brew cleanup` is the tool's own way. |
+| `~/Library/Caches/Homebrew`, `~/Library/Caches/homebrew` | Downloaded bottles and casks | Re-download. `brew cleanup` empties it too, and also removes the outdated versions of installed formulae: say so if you suggest it. |
 | `~/.npm/_cacache` | npm's content-addressable cache | Re-download. `npm cache clean --force`. |
 | `~/Library/Caches/Yarn`, `~/Library/pnpm/store`, `~/.pnpm-store` | JS package stores | Re-download. pnpm's store is shared by every project — deleting it forces a refetch for all of them. |
 | `~/.cargo/registry` | Rust crate sources and caches | Re-download. `~/.cargo/bin` is **not** this: it holds installed binaries. |
 | `~/go/pkg/mod`, `~/Library/Caches/go-build` | Go module cache and build cache | Re-download / rebuild. `go clean -modcache`, `go clean -cache`. |
-| `~/.m2/repository`, `~/.gradle/caches` | JVM dependency caches | Re-download, and these are slow to refill. |
+| `~/.gradle/caches` | JVM dependency and build caches | Re-download, and slow to refill. |
+| `~/.m2/repository` | Maven's local repository, **not only a cache** | Most of it re-downloads. JARs put there by hand (`install:install-file`) or built locally (`mvn install`) have no other copy: ask before proposing it. |
 | `~/.nuget/packages` | NuGet packages | Re-download. |
 | `~/Library/Caches/pip`, `~/Library/Caches/uv` | Python wheel caches | Re-download. |
 | `~/Library/Developer/Xcode/DerivedData` | Per-project build products, indexes | Rebuild, and the first build after is slow. |
 | `~/Library/Caches/org.swift.swiftpm`, `~/Library/Caches/CocoaPods` | Dependency caches | Re-download. |
 | `~/.npm/_npx` | Throwaway install tree per `npx <pkg>`, never evicted | Re-download. Routinely larger than `_cacache` — check both. |
-| `node_modules`, `.venv`, `target`, `build`, `bin`, `obj`, `__pycache__`, `.next`, `dist` | Per-project build/dependency trees | Reinstall or rebuild. Individually small, collectively often the single largest finding — always `find` them. |
+| `node_modules`, `target`, `bin`, `obj`, `__pycache__`, `.next` | Per-project build/dependency trees | Reinstall or rebuild. Individually small, collectively often the single largest finding — always `find` them. |
+| `.venv`, `build`, `dist` | The same, **when the project can recreate them** | A `.venv` with no lock file or requirements beside it cannot be rebuilt as it was. `build` and `dist` are also where people keep the binaries they shipped. Check for the project file first. |
 
 ### `bin/` and `obj/` are not safe by name
 
@@ -31,10 +33,13 @@ projects keep compiled binaries there. A bare
 `find ~ -type d -name bin -exec rm -rf {} +` destroys every virtualenv on the
 disk.
 
-What makes one safe is a **sibling project file** — `*.csproj`, `*.fsproj`,
-`*.sln` next to the `bin/`, `Cargo.toml` next to a `target/`. Run `explain` on
-any such folder: SpaceMatters applies exactly that rule and tells you which side
-the folder falls on. It cleans the qualifying ones itself.
+What makes one safe is two facts together: a **sibling project file** —
+`*.csproj` or `*.fsproj` next to the `bin/`, `Cargo.toml` next to a `target/` —
+and, for `bin` and `obj`, **nothing inside that a build does not write**. A
+solution file (`*.sln`) proves nothing: it sits at the repository root, where
+`bin/` is as likely to hold the team's own scripts. Run `explain` on any such
+folder: SpaceMatters applies exactly that rule and tells you which side the
+folder falls on. It cleans the qualifying ones itself.
 
 Do **not** recommend `dotnet clean` as the tidy alternative. It cleans one
 configuration of one project, leaves `Release/` and `project.assets.json` in
@@ -59,21 +64,27 @@ installed. Removing the directory is both more complete and faster.
      is an assumption, and measuring it takes one read per folder.
 
   Each hash folder holds a `workspace.json` naming the project it belongs to, so
-  orphan status is *decidable*, not a guess. Run `explain` on the directory —
-  SpaceMatters counts live vs orphaned workspaces for you — and never propose
-  emptying the whole thing. The app offers the orphaned folders only.
+  orphan status is usually *decidable*, not a guess. The exception is a project
+  on a disk that is not connected, or on another machine: a missing path proves
+  nothing there. Run `explain` on the directory — SpaceMatters counts live,
+  orphaned and undecidable workspaces for you — and never propose emptying the
+  whole thing. The app offers the orphaned folders only.
 - **`~/Library/Caches/JetBrains/<Product><Version>`** — one tree per IDE version
-  ever installed. Old versions are pure waste once uninstalled; the current one
-  regenerates but reindexing is slow. `~/Library/Application Support/JetBrains`
-  is different: settings and installed plugins, not a cache.
+  ever installed. Indexes and caches in it regenerate, slowly. `LocalHistory`
+  does **not**: it is the IDE's own undo across sessions, sometimes the only
+  copy of an uncommitted edit, and it lives here despite the folder's name. Name
+  it before proposing an old version's tree, and leave it out of the current
+  one's. `~/Library/Application Support/JetBrains` is settings and installed
+  plugins, not a cache.
 - **`~/Library/Developer/CoreSimulator/Devices`** — every simulator ever created,
   each a full disk image. `xcrun simctl delete unavailable` removes the ones
   tied to runtimes you no longer have.
 - **`~/Library/Developer/Xcode/iOS DeviceSupport`** — symbol caches per device
   and iOS version, one folder per combination, regenerated on next connect.
 - **Electron app caches** (`Slack`, `Notion`, `Discord`, …) under
-  `Application Support/<app>/{Cache, Code Cache, GPUCache, Service Worker}` —
-  refetched. Their siblings are not: see below.
+  `Application Support/<app>/{Cache, Code Cache, GPUCache}` and
+  `Service Worker/CacheStorage` — refetched. The rest of `Service Worker` and
+  their siblings are not: see below.
 - **`~/Library/Caches` as a whole is not one thing.** It mixes three
   populations: per-app caches keyed by bundle id (`us.zoom.xos`,
   `com.tinyspeck.slackmacgap`), developer tool caches with plain names
@@ -127,8 +138,10 @@ Deleting these loses data the app cannot get back.
   large media library is to move it to an external drive, or to offload
   originals to iCloud, never to delete.
 - **`.git`** — and especially not `.git/objects` or `*.pack` files, which *are*
-  the repository. When a `.git` is genuinely huge, the answer is `git gc
-  --aggressive --prune=now`, or `git worktree`/shallow clones going forward.
+  the repository. When a `.git` is genuinely huge, the answer is a plain
+  `git gc`, or `git worktree`/shallow clones going forward. Do not suggest
+  `--prune=now`: it also throws away the unreachable objects that are the only
+  way back to a dropped stash or a deleted branch.
 - **Time Machine local snapshots** — they show as disk usage and are managed by
   the system, which reclaims them under pressure. `tmutil thinlocalsnapshots`
   exists, but macOS handles this on its own; recommending manual deletion is
@@ -141,9 +154,20 @@ Container and VM disk images declare a huge length and allocate a fraction of
 it: `~/.colima`, `~/.lima`, `~/Library/Containers/com.docker.docker`,
 `~/Library/Application Support/com.apple.container`, Parallels and VMware
 bundles, `.ext4`/`.raw`/`.qcow2` files. `explain` reports the gap. Deleting
-frees the on-disk figure, not the apparent one — and the tool's own reclaim
-command (`docker system prune`, `podman system prune`, `colima delete`) is
+frees the on-disk figure, not the apparent one — and going through the tool is
 almost always the better answer than removing files under it.
+
+**None of the tools' commands is a cache cleanup.** Say what each one takes, and
+get an explicit yes for it, not for "freeing space":
+
+| Command | What goes |
+|---|---|
+| `docker system prune`, `podman system prune` | Every stopped container with whatever was written inside it, unused networks, dangling images, build cache |
+| … with `-a` | Also every image no container uses, including ones pulled on purpose or built locally and pushed nowhere |
+| … with `--volumes`, or `volume prune` | Volumes no container uses. That is where databases live, and nothing regenerates them |
+| `colima delete`, `podman machine rm` | The whole VM. Assume its images, containers and volumes go with it |
+
+`docker builder prune` and `docker image prune` (no `-a`) are the mild ones.
 
 **Pruning inside a VM does not shrink its disk image — but that does not mean
 the space is lost.** The guest frees the blocks; the host file keeps them

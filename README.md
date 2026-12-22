@@ -8,7 +8,7 @@ A space usage visualizer for Disks, VMs, Kubernetes and even ssh. It scans fast,
 
 ## What it does
 
-Pick a disk, a cluster, a VM, and SpaceMatters maps everything inside it as a squarified treemap, next to a sortable directory outline and a breakdown by file type. The view fills in live during the scan instead of appearing at the end. Toggle between on-disk and logical sizes, and rescan just what changed when the disk moves under you.
+Pick a disk, a cluster, a VM, and SpaceMatters maps everything inside it as a squarified treemap, next to a sortable directory outline and a breakdown by file type. The view fills in live during the scan instead of appearing at the end, and keeps up afterwards: what changes on the disk is rescanned on its own. Sizes are what files occupy on the disk; when a file claims far more than it occupies, as VM images do, both figures are shown.
 
 ## Beyond the local disk
 
@@ -16,8 +16,9 @@ The home screen lists everything worth analyzing, not just volumes.
 
 ![Home screen: internal disk, Low-Hanging Fruits safe cleanup, Podman virtual machines and Kubernetes contexts](docs/screenshots/home.webp)
 
-- **Low-Hanging Fruits** — a safe one-click cleanup pass over the usual suspects: Trash, `DerivedData`, npm and NuGet caches, stale files in `/tmp` and `$TMPDIR`, and friends. Caches come back on demand; the few rows that don't (Trash, temporary leftovers, orphaned editor state) are marked and never swept up by Select all.
+- **Low-Hanging Fruits** — a cleanup pass over the usual suspects: Trash, `DerivedData`, npm and NuGet caches, stale files in `/tmp` and `$TMPDIR`, and friends. Caches come back on demand. The rows that may not (Trash, temporary leftovers, orphaned editor state, the Maven repository, which can hold JARs installed by hand) are marked "not only a cache" and never swept up by Select all. What makes a folder eligible is checked again right before it is removed ([the rules](docs/specs/SPEC-16-what-may-be-deleted.md)).
 - **Virtual machines** — Podman machines, scanned from inside the VM.
+- **Containers** — images, layers, containers and volumes of Podman or Docker, with what each one really frees, and a prune that says how much it is about to take.
 - **Kubernetes** — pick a kube context and see every PVC by namespace, provisioned capacity against actual usage, as the same treemap.
 
 ![Kubernetes view: 26 PVCs across 8 namespaces, capacity vs. used, with a per-PVC treemap](docs/screenshots/kubernetes-pvcs.webp)
@@ -32,7 +33,7 @@ Sizes are atomic counters propagated up the ancestor chain as each directory com
 
 ## Asking an LLM about your disk
 
-Two ways, both local — nothing is uploaded, and SpaceMatters still makes no network request beyond its update feed.
+Two ways. SpaceMatters itself sends nothing anywhere in either: it writes to your clipboard, or answers a program on this Mac. **Your assistant does**: folder names, sizes and dates it reads this way become part of the conversation, and go to whoever runs the model.
 
 **Copy a briefing.** `⌘⇧C` puts a compact digest of the current view on the clipboard: totals, file types, and a tree budgeted to a few thousand tokens. Detail follows size rather than depth, single-child chains collapse, small siblings roll up, and folders carry what a size alone can't say — `cold:8mo` when nothing inside has been written since, `sparse`, or `cache:npm` when it's a location the app can safely empty itself. Paste it into any assistant.
 
@@ -81,18 +82,20 @@ xattr -d com.apple.quarantine /Applications/SpaceMatters.app
 
 SpaceMatters updates itself in place via [Sparkle](https://sparkle-project.org) — that first-launch dance never comes back: updates are verified by a signature pinned inside the app and released from quarantine by the updater, and the Full Disk Access grant survives them.
 
-Nothing runs before you opt in. On the second launch the app asks whether it may check for updates automatically; decline and it never checks on its own. "Check for Updates…" in the app menu works on demand either way. The only network request the app ever makes is fetching the update feed and archive from this repository's Releases — no telemetry, nothing is sent.
+Nothing runs before you opt in. On the second launch the app asks whether it may check for updates automatically; decline and it never checks on its own. "Check for Updates…" in the app menu works on demand either way. Fetching the update feed and archive from this repository's Releases is the only request the app makes on its own account — no telemetry, nothing is sent. The tools it runs for you do use the network, when you open a view that needs them: `ssh` to the host you typed, `kubectl` to the cluster you picked, `podman` or `docker` to their engine.
 
 ## Good to know
 
 - This project is vibe-coded.
 - Feedbacks are welcome ;)
-- The physical total matches `du -skx` in testing. The scan stays on the volume you picked and does not cross into mounted filesystems (swap, Preboot, external disks, DMGs), like `du -x`.
+- The scan stays on the volume you picked and does not cross into mounted filesystems (swap, Preboot, external disks, DMGs), like `du -x`.
 - Symlinks are counted by their own size and never followed, so no cycles.
-- Files with hard links are counted once per link, as WinDirStat does.
+- Files with hard links are counted once per link by default, as WinDirStat and `du -l` do. Switch the toolbar to **Exact** to count them once: that total matches `du -skx` in testing.
 - Scanning system locations may require granting access. Entries that cannot be read are skipped and reported as a skipped count.
-- The treemap works at directory granularity, files aggregate into their folder. This is a deliberate memory tradeoff, and finer per file detail may come later.
+- Memory holds folders, not files: the files of a folder are read when you zoom in on it, and drawn as one block until then.
 
 ## Requirements
 
-macOS 15 or later, with a Swift 6 toolchain (Xcode 16 or later).
+macOS 15 or later. The released app is built for Apple Silicon only.
+
+To build it yourself: a Swift 6 toolchain (Xcode 16 or later), then `./Packaging/bundle.sh`.

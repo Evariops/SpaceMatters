@@ -88,8 +88,10 @@ A table, most bytes first:
 - **Why** is the evidence, not a restatement of the size: what the folder is,
   when it was last written, whether it regenerates.
 - **How** is the concrete action: the app's cleanup pass, a shell command, a
-  tool's own command (`docker system prune`, `git gc`, `brew cleanup`), or
-  "move to external drive".
+  tool's own command (`docker image prune`, `git gc`, `brew cleanup`), or
+  "move to external drive". When a command removes more than the row's path, say
+  what else it takes; `docker system prune` and volume commands need the user's
+  explicit yes (see `references/directories.md`).
 - Total up what the plan actually frees, and be honest about the uncertainty
   when locations were unreadable.
 
