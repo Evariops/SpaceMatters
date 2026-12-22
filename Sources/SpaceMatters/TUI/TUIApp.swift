@@ -23,7 +23,17 @@ final class TUIApp {
         case menu(Menu)
         case confirm(Confirm)
         case prompt(Prompt)
-        case note(title: String, lines: [String])
+        case note(title: String, lines: [Paragraph])
+        /// Why the scan could not run. Closing it leads back to the menu when
+        /// there is nothing behind it to browse.
+        case failure([Paragraph])
+    }
+
+    /// Box text, wrapped when it is drawn: only then is the width known.
+    enum Paragraph: Equatable {
+        case prose(String)
+        /// Broken anywhere rather than shortened.
+        case path(String)
     }
 
     struct Menu {
@@ -41,11 +51,20 @@ final class TUIApp {
 
     struct Confirm {
         let title: String
-        let lines: [String]
+        /// What the answer rests on: the size, the whole path. All of it is on
+        /// screen, or the question is not asked.
+        let facts: [Paragraph]
+        /// What can be longer than any screen. It scrolls in the room left.
+        var list: [Paragraph] = []
+        /// Explanations: the first thing to go on a short terminal.
+        var details: [Paragraph] = []
+        /// Which key does what.
+        let keys: String
         let danger: Bool
         /// Typed confirmation: `⏎` is enough for the reversible path (the
         /// Trash), `y` is required where nothing comes back.
         let requiresYes: Bool
+        var scroll = 0
         let action: () -> Void
     }
 
@@ -59,6 +78,10 @@ final class TUIApp {
     private let host: TUIHost
     private(set) var route: Route = .home
     private(set) var overlay: Overlay?
+    /// The question now open has been drawn, whole. Until then no key answers it.
+    private var questionShown = false
+    /// How far its list can scroll, as of the last frame.
+    private var questionScrollLimit = 0
 
     private var home = TUIHome()
     private var browser: TUIBrowser?
@@ -76,6 +99,11 @@ final class TUIApp {
     /// The last thing that happened, shown in the footer until the next key.
     private var note: String?
     private var tick = 0
+    /// The current failure was already told: it is still the scan's state after
+    /// the box is closed, and asking again every frame would never let go.
+    private var failureShown = false
+    /// The tree the search results were last matched against.
+    private var resultsVersion: UInt64 = 0
 
     /// `loadSources: false` for `--tui <path>`: the menu is not shown, and the
     /// probes (`podman`, `kubectl`…) would hold the one job slot for nothing —
@@ -97,41 +125,49 @@ final class TUIApp {
     func refresh() {
         tick += 1
         status = host.status
-        if let note = host.takeNote() {
-            self.note = note
-            // A job that just landed may have detached nodes the screens are
-            // still pointing at.
-            browser?.reconcile()
-            if results != nil {
-                results?.keep(host.root.map(Self.liveNodes) ?? [])
-            }
-        }
+        let jobNote = host.takeNote()
+        if let jobNote { note = jobNote }
+        if status.phase != .failed { failureShown = false }
         switch route {
         case .home:
             home.sources = host.sources
         case .browser:
             if let root = host.root {
-                if browser == nil || browser?.root !== root { makeBrowser(root: root) }
+                if browser?.root !== root || browser?.rootPath != status.rootPath { makeBrowser(root: root) }
+                let before = browser?.currentPath
                 browser?.refreshListing()
+                if let before, before != browser?.currentPath, note == nil {
+                    note = "\(before) is no longer there"
+                }
             } else if status.phase == .idle {
                 browser = nil
                 goHome()
             }
-            if status.phase == .failed, let failure = status.failure, overlay == nil {
-                overlay = .note(title: "That scan could not run", lines: TextCell.wrap(failure, 56))
+            if status.phase == .failed, !failureShown, let failure = status.failure, overlay == nil {
+                failureShown = true
+                overlay = .failure([.prose(failure), .prose(""), .prose(
+                    nothingWasRead ? "Any key goes back to the menu."
+                                   : "Any key shows what was read before it stopped.")])
             }
         case .cleanup:
             cleanupScreen.state = host.cleanup
         case .table:
             if let kind = tableScreen?.kind { tableScreen?.table = host.table(kind) }
         case .results:
-            break
+            // The folders in the list may have been removed or read again since
+            // — by a job that just landed, or by the live watcher.
+            if jobNote != nil || resultsVersion != status.treeVersion {
+                resultsVersion = status.treeVersion
+                results?.follow(host.root, rootPath: status.rootPath)
+            }
         }
     }
 
+    private var nothingWasRead: Bool { status.files == 0 && host.root?.children.isEmpty ?? true }
+
     private func makeBrowser(root: FSNode) {
         var browser = TUIBrowser(root: root, rootPath: status.rootPath)
-        browser.filesProvider = { [host] node in host.files(in: node) }
+        browser.filesProvider = { [host] path in host.files(in: path) }
         browser.refreshListing()
         self.browser = browser
     }
@@ -165,16 +201,17 @@ final class TUIApp {
     /// read that brings more than one key is refused whole — a person answers
     /// with one key, a paste in a terminal without bracketed paste does not.
     func apply(batch keys: [TerminalKey]) -> BatchOutcome {
-        if isConfirming, keys.count > 1 {
+        // Scrolling the question's list is no answer, and a wheel sends its
+        // arrows several at a time.
+        if isConfirming, keys.count > 1, !keys.allSatisfy({ $0 == .up || $0 == .down }) {
             note = "Answer with a single key — that came in as a burst (a paste?)"
             return .awaitAnswer
         }
         for key in keys {
             if key == .suspend { return .suspend }
-            let wasConfirming = isConfirming
             guard apply(key) else { return .quit }
             if wantsToQuit { return .quit }
-            if !wasConfirming, isConfirming { return .awaitAnswer }
+            if isConfirming, !questionShown { return .awaitAnswer }
         }
         return .keepGoing
     }
@@ -212,6 +249,9 @@ final class TUIApp {
         switch overlay {
         case .help, .note:
             overlay = nil
+        case .failure:
+            overlay = nil
+            if nothingWasRead { closeScan() }
         case .menu(var menu):
             switch key {
             case .up, .char("k"): menu.selected = max(0, menu.selected - 1)
@@ -222,21 +262,27 @@ final class TUIApp {
             case .escape, .char("q"), .char("m"), .left: overlay = nil
             case .char(let c):
                 // The menu is also a key legend: typing the shortcut runs it.
-                if let item = menu.items.first(where: { $0.key == String(c) }) {
+                if let item = menu.items.first(where: { $0.key == (c == " " ? "space" : String(c)) }) {
                     overlay = nil
                     return handle(item.request)
                 }
             default: break
             }
             if case .menu = overlay { overlay = .menu(menu) }
-        case .confirm(let confirm):
+        case .confirm(var confirm):
             switch key {
-            case .char("y"), .char("Y"):
+            // An answer to a question nobody has seen yet is no answer.
+            case .char("y") where questionShown, .char("Y") where questionShown:
                 overlay = nil
                 confirm.action()
-            case .enter where !confirm.requiresYes:
+            case .enter where questionShown && !confirm.requiresYes:
                 overlay = nil
                 confirm.action()
+            case .up, .down, .pageUp, .pageDown, .char("k"), .char("j"):
+                let page = key == .pageUp || key == .pageDown ? 5 : 1
+                let delta = [.up, .pageUp, .char("k")].contains(key) ? -page : page
+                confirm.scroll = min(max(0, confirm.scroll + delta), questionScrollLimit)
+                overlay = .confirm(confirm)
             case .escape, .char("n"), .char("N"), .char("q"):
                 overlay = nil
                 note = "Cancelled — nothing was touched"
@@ -292,18 +338,19 @@ final class TUIApp {
             overlay = .menu(menu(for: route))
 
         case .info(let target):
-            overlay = .note(title: target.name, lines: describe(target))
+            overlay = .note(title: TextCell.sanitize(target.name), lines: describe(target))
 
         case .confirmDelete(let target, let permanently):
             confirmDelete(target, permanently: permanently)
 
-        case .rescan(let node):
+        case .rescan(let path):
             guard status.canDelete else { return noteRefusal() }
-            host.rescan(node)
+            host.rescan(path)
 
         case .rescanAll:
             host.rescanAll()
             browser = nil
+            failureShown = false
             note = "Rescanning…"
 
         case .cancelScan:
@@ -314,29 +361,31 @@ final class TUIApp {
 
         case .reveal(let target):
             guard status.isHostScan else { return noteRefusal() }
-            if let path = path(of: target) { host.reveal(path) }
+            host.reveal(target.path)
 
         case .open(let target):
             guard status.isHostScan else { return noteRefusal() }
-            if let path = path(of: target) { host.open(path) }
+            host.open(target.path)
 
-        case .goTo(let node):
-            goTo(node)
+        case .goTo(let path):
+            goTo(path)
 
-        case .find(let node):
+        case .showTypes:
+            browser?.openTypes()
+
+        case .find:
             overlay = .prompt(Prompt(
                 title: "Find folders by name",
                 hint: "glob — node_modules, *.xcarchive, .venv",
                 value: "",
-                submit: { [weak self] pattern in self?.runFind(pattern, in: node) }))
+                submit: { [weak self] pattern in self?.runFind(pattern) }))
 
-        case .top(let node):
-            show(results: TreeQuery.top(of: node, limit: 200), kind: .top, in: node)
+        case .top:
+            show(.top) { TreeQuery.top(of: $0, limit: 200) }
 
-        case .aged(let node):
+        case .aged:
             let days = 180.0
-            show(results: TreeQuery.aged(in: node, olderThanDays: days, minBytes: 10 << 20),
-                 kind: .aged(days: days), in: node)
+            show(.aged(days: days)) { TreeQuery.aged(in: $0, olderThanDays: days, minBytes: 10 << 20) }
 
         case .start(let source):
             start(source)
@@ -388,6 +437,7 @@ final class TUIApp {
         case .volume, .path, .vm:
             browser = nil
             results = nil
+            failureShown = false
             route = .browser
             host.start(source)
         }
@@ -405,55 +455,59 @@ final class TUIApp {
         start(.path(path))
     }
 
-    private func runFind(_ pattern: String, in node: FSNode) {
+    private func runFind(_ pattern: String) {
         // A bare word means "a folder called that", which is what people type.
         let glob = pattern.contains("*") || pattern.contains("?") ? pattern : "*\(pattern)*"
-        show(results: TreeQuery.find(in: node, pattern: glob), kind: .find(pattern: glob), in: node)
+        show(.find(pattern: glob)) { TreeQuery.find(in: $0, pattern: glob) }
     }
 
-    private func show(results nodes: [FSNode], kind: TUIResults.Kind, in scope: FSNode) {
-        let hits = nodes.map { TUIResults.Hit(node: $0, path: host.path(of: $0) ?? $0.name) }
-        results = TUIResults(kind: kind, scope: host.path(of: scope) ?? status.rootPath,
-                             hits: hits, scanTotal: host.root?.sizeOnDisk ?? status.onDisk)
+    /// Run a query over the folder being browsed and show what it found.
+    private func show(_ kind: TUIResults.Kind, _ query: (FSNode) -> [FSNode]) {
+        guard let scope = browser?.current, let path = browser?.currentPath else { return }
+        let found = query(scope)
+        let paths = Self.paths(of: found, under: scope, at: path)
+        let hits = found.compactMap { node in
+            paths[ObjectIdentifier(node)].map { TUIResults.Hit(node: node, path: $0) }
+        }
+        results = TUIResults(kind: kind, scope: path, hits: hits,
+                             scanTotal: host.root?.sizeOnDisk ?? status.onDisk)
+        resultsVersion = status.treeVersion
         route = .results
     }
 
-    /// Walk the browser to a folder found elsewhere (a search hit).
+    /// The path of each node, read on the way down from `folder`.
     ///
-    /// The trail is built top-down. Climbing `node.parent` instead would be
-    /// shorter and would trap: `parent` is `unowned`, and the hit may be all
-    /// that is left of a subtree a delete detached meanwhile.
-    private func goTo(_ node: FSNode) {
-        guard let root = host.root, let chain = Self.chain(from: root, to: node) else {
+    /// Not by climbing from each node: the live watcher may drop a folder between
+    /// the query and this line, and from then on it leads nowhere. One that is not
+    /// found any more has no path, and no row.
+    private static func paths(of nodes: [FSNode], under folder: FSNode, at path: String) -> [ObjectIdentifier: String] {
+        var wanted = Set(nodes.map(ObjectIdentifier.init))
+        var paths: [ObjectIdentifier: String] = [:]
+        var names: [String] = []
+        func walk(_ node: FSNode) {
+            for child in node.children where !wanted.isEmpty {
+                names.append(child.name)
+                if wanted.remove(ObjectIdentifier(child)) != nil {
+                    paths[ObjectIdentifier(child)] = TUIBrowser.path(names.joined(separator: "/"), in: path)
+                }
+                walk(child)
+                names.removeLast()
+            }
+        }
+        walk(folder)
+        return paths
+    }
+
+    /// Walk the browser to a folder found elsewhere (a search hit).
+    private func goTo(_ path: String) {
+        if let root = host.root, browser?.root !== root { makeBrowser(root: root) }
+        guard host.root != nil, browser?.walk(to: path) == true else {
             note = "That folder is no longer in the scan"
             return
         }
-        if browser == nil || browser?.root !== root { makeBrowser(root: root) }
-        browser?.walk(to: chain)
         browser?.refreshListing()
         results = nil
         route = .browser
-    }
-
-    /// Root → node, excluding the root. `nil` when the node is not in the tree.
-    private static func chain(from root: FSNode, to node: FSNode) -> [FSNode]? {
-        if node === root { return [] }
-        for child in root.children {
-            if let tail = chain(from: child, to: node) { return [child] + tail }
-        }
-        return nil
-    }
-
-    /// Every node still hanging under the root, for screens holding nodes the
-    /// tree may have dropped.
-    private static func liveNodes(_ root: FSNode) -> Set<ObjectIdentifier> {
-        var live: Set<ObjectIdentifier> = []
-        var stack = [root]
-        while let node = stack.popLast() {
-            live.insert(ObjectIdentifier(node))
-            stack.append(contentsOf: node.children)
-        }
-        return live
     }
 
     // MARK: Destructive paths
@@ -471,20 +525,22 @@ final class TUIApp {
             note = "Something is already running"
             return
         }
-        if case .folder(let node) = target, node.parent == nil {
+        guard target.path != status.rootPath else {
             note = "That is the root of the scan — pick something inside it"
             return
         }
-        guard let path = path(of: target) else {
-            note = "Could not resolve that path"
+        let name = TextCell.sanitize(target.name)
+        // Resolved now: what the question names is what the answer removes.
+        guard let victim = host.deletion(of: target) else {
+            note = "\(name) is not where the scan found it any more — r reads this folder again"
             return
         }
         // A folder the scanner never read has no size: its 0 B means "unknown",
         // and a prompt saying "0 B on disk" reads as "it is empty".
         var neverRead = false
-        if case .folder(let node) = target { neverRead = node.isUnreadable || !node.isScanned }
+        if case .folder(let node, _) = target { neverRead = node.isUnreadable || !node.isScanned }
         if neverRead && permanently {
-            note = "\(target.name) was never read, so its size is unknown — re-read it (r), "
+            note = "\(name) was never read, so its size is unknown — re-read it (r), "
                 + "or send it to the Trash (d)"
             return
         }
@@ -492,32 +548,33 @@ final class TUIApp {
         let size: String
         if neverRead {
             size = "Size unknown — this folder was never read"
-        } else if status.phase == .cancelled, target.isFolder {
-            size = "At least \(Format.bytes(target.bytes)) on disk — the scan was stopped before the end"
+        } else if status.phase == .cancelled, victim.isDirectory {
+            size = "At least \(Format.bytes(victim.bytes)) on disk — the scan was stopped before the end"
         } else {
-            size = "\(Format.bytes(target.bytes)) on disk"
+            size = "\(Format.bytes(victim.bytes)) on disk"
         }
-        // The whole path, wrapped: the start of it is what tells two
-        // `node_modules` apart.
-        var lines = [size] + TextCell.wrapPath(path, 56) + [""]
-        if permanently {
-            lines.append("Deleted for good. There is no Trash to fish it out of,")
-            lines.append("and no undo.")
-            lines.append("")
-            lines.append("Press y to delete, esc to cancel.")
-        } else {
-            lines.append("It goes to the Trash — put it back from Finder if you")
-            lines.append("picked the wrong one.")
-            lines.append("")
-            lines.append("Press ⏎ to move it, esc to cancel.")
-        }
-        overlay = .confirm(Confirm(
-            title: permanently ? "Delete \(target.name) permanently?" : "Move \(target.name) to the Trash?",
-            lines: lines,
+        ask(Confirm(
+            title: permanently ? "Delete \(name) permanently?" : "Move \(name) to the Trash?",
+            // The whole path: the start of it is what tells two `node_modules` apart.
+            facts: [.prose(size), .path(victim.path)],
+            details: [.prose(permanently
+                ? "Deleted for good. There is no Trash to fish it out of, and no undo."
+                : "It goes to the Trash — put it back from Finder if you picked the wrong one.")],
+            keys: permanently ? "Press y to delete, esc to cancel." : "Press ⏎ to move it, esc to cancel.",
             danger: permanently,
             requiresYes: permanently,
-            action: { [host] in host.delete(target, permanently: permanently) }))
+            action: { [host] in host.delete(victim, permanently: permanently) }))
     }
+
+    private func ask(_ question: Confirm) {
+        overlay = .confirm(question)
+        questionShown = false
+        questionScrollLimit = 0
+    }
+
+    /// More locations than this, per target, are counted rather than listed: a
+    /// discovered one can hold thousands of build folders.
+    private static let listedPathsPerTarget = 40
 
     private func confirmClean() {
         guard status.busy == nil else {
@@ -534,19 +591,25 @@ final class TUIApp {
             note = "Nothing picked — space ticks a row, a selects the regenerable ones"
             return
         }
-        var lines = ["\(Format.bytes(state.totalSelected)) across \(picked.count) target\(picked.count == 1 ? "" : "s"):", ""]
-        for row in picked.prefix(6) {
-            lines.append("  · \(row.name) — \(Format.bytes(row.bytes))")
+        let targets = Format.plural(Int64(picked.count), "target")
+        var facts: [Paragraph] = [.prose("\(Format.bytes(state.totalSelected)) across \(targets)")]
+        let lost = picked.filter { !$0.regenerable }.map { TextCell.visible($0.name) }
+        if !lost.isEmpty {
+            facts.append(.prose("NOT regenerable, these bytes do not come back: " + lost.joined(separator: ", ")))
         }
-        if picked.count > 6 { lines.append("  · and \(picked.count - 6) more") }
-        lines.append("")
-        if picked.contains(where: { !$0.regenerable }) {
-            lines.append("One of these is NOT regenerable — its bytes do not come back.")
+        var list: [Paragraph] = []
+        for row in picked {
+            let how = row.nativeLabel.map { ", by \($0)" } ?? ""
+            list.append(.prose("· \(TextCell.visible(row.name)) — \(Format.bytes(row.bytes))\(how)"))
+            list += row.paths.prefix(Self.listedPathsPerTarget).map { .path("  " + $0) }
+            let unlisted = row.paths.count - Self.listedPathsPerTarget
+            if unlisted > 0 { list.append(.prose("  and \(Format.plural(Int64(unlisted), "more location"))")) }
         }
-        lines.append("Press y to empty them, esc to cancel.")
-        overlay = .confirm(Confirm(
-            title: "Empty \(picked.count) target\(picked.count == 1 ? "" : "s")?",
-            lines: lines,
+        ask(Confirm(
+            title: "Empty \(targets)?",
+            facts: facts,
+            list: list,
+            keys: "Press y to empty them, esc to cancel.",
             danger: true,
             requiresYes: true,
             action: { [host] in host.cleanSelected() }))
@@ -563,18 +626,19 @@ final class TUIApp {
         let what = status.isScanning
             ? "The scan is still running — closing it stops it."
             : "Read in \(Format.seconds(status.elapsed)) — closing it means scanning again to come back."
-        overlay = .confirm(Confirm(
+        ask(Confirm(
             title: "Close this scan?",
-            lines: TextCell.wrapPath(status.rootPath, 56) + ["", what, "",
-                                                      "Press ⏎ to close it, esc to stay."],
+            facts: [.path(status.rootPath), .prose(what)],
+            keys: "Press ⏎ to close it, esc to stay.",
             danger: false,
             requiresYes: false,
-            action: { [weak self] in
-                guard let self else { return }
-                self.host.goHome()
-                self.browser = nil
-                self.goHome()
-            }))
+            action: { [weak self] in self?.closeScan() }))
+    }
+
+    private func closeScan() {
+        host.goHome()
+        browser = nil
+        goHome()
     }
 
     /// Back to the menu, with what it lists: `--tui <path>` skipped the probes.
@@ -593,10 +657,10 @@ final class TUIApp {
     /// Quitting mid-job would stop a deletion halfway; say so and ask.
     private func confirmQuitIfBusy() -> Bool {
         guard let busy = status.busy else { return false }
-        overlay = .confirm(Confirm(
+        ask(Confirm(
             title: "Quit while this is running?",
-            lines: [busy, "", "Quitting now stops it where it stands.",
-                    "Press y to quit anyway, esc to stay."],
+            facts: [.prose(busy), .prose("Quitting now stops it where it stands.")],
+            keys: "Press y to quit anyway, esc to stay.",
             danger: true,
             requiresYes: true,
             action: { [weak self] in self?.wantsToQuit = true }))
@@ -606,32 +670,32 @@ final class TUIApp {
     /// Set by the quit confirmation; the frame loop checks it.
     private(set) var wantsToQuit = false
 
+    /// Ctrl-Z, where no shell would bring the app back.
+    func cannotSuspend() {
+        note = "No shell to come back from here — Ctrl-Z ignored, q quits"
+    }
+
     private func noteRefusal() -> Bool {
-        note = status.isHostScan ? "Not while the scan is running" : "This scan is read-only"
+        if !status.isHostScan {
+            note = "This scan is read-only"
+        } else {
+            note = status.isScanning ? "Not while the scan is running" : "Something is already running"
+        }
         return true
     }
 
-    private func path(of target: TUITarget) -> String? {
-        switch target {
-        case .folder(let node): return host.path(of: node)
-        case .file(let file, let parent):
-            guard let base = host.path(of: parent) else { return nil }
-            return (base == "/" ? "/" : base + "/") + file.name
-        }
-    }
-
-    private func describe(_ target: TUITarget) -> [String] {
+    private func describe(_ target: TUITarget) -> [Paragraph] {
         var lines: [String] = []
         switch target {
-        case .folder(let node):
+        case .folder(let node, _):
             lines.append("\(Format.bytes(node.sizeOnDisk)) on disk")
             lines.append(Format.plural(node.fileCount.load(ordering: .relaxed), "file")
                          + " · " + Format.plural(Int64(node.childCount), "sub-folder"))
             if node.isUnreadable {
-                lines += TextCell.wrap("This folder could not be opened, so its size reads as 0 "
-                                       + "and is not one. If macOS privacy protection is why, Full "
-                                       + "Disk Access for the terminal this runs in would let the "
-                                       + "scanner in.", 56)
+                lines.append("This folder could not be opened, so its size reads as 0 "
+                             + "and is not one. If macOS privacy protection is why, Full "
+                             + "Disk Access for the terminal this runs in would let the "
+                             + "scanner in.")
             }
             if let written = node.newestWrite {
                 lines.append("newest write \(Format.age(written))")
@@ -640,22 +704,16 @@ final class TUIApp {
             } else if !node.isUnreadable && node.fileCount.load(ordering: .relaxed) == 0 {
                 lines.append("no files in here")
             }
-            if let divergence = node.divergence {
-                lines += TextCell.wrap(divergence.summary, 56)
-            }
+            if let divergence = node.divergence { lines.append(divergence.summary) }
             if !node.isScanned { lines.append("still being read by the scanner") }
         case .file(let file, _):
             lines.append("\(Format.bytes(file.bytes)) on disk")
             if file.apparent != file.bytes {
                 lines.append("\(Format.bytes(file.apparent)) apparent")
             }
-            if let divergence = file.divergence { lines += TextCell.wrap(divergence.summary, 56) }
+            if let divergence = file.divergence { lines.append(divergence.summary) }
         }
-        if let path = path(of: target) {
-            lines.append("")
-            lines += TextCell.wrapPath(path, 56)
-        }
-        return lines
+        return lines.map(Paragraph.prose) + [.prose(""), .path(target.path)]
     }
 
     // MARK: Menu & help
@@ -664,7 +722,7 @@ final class TUIApp {
         switch route {
         case .home:
             return Menu(title: "SpaceMatters", items: [
-                .init(key: "⏎", label: "Analyse what is selected", request: .none),
+                .init(key: "⏎", label: "Analyse what is selected", request: home.selectedRequest),
                 .init(key: "/", label: "Scan a path…", request: .promptPath),
                 .init(key: "", label: "Low-Hanging Fruits — safe cleanup", request: .start(.cleanup)),
                 .init(key: "r", label: "Look for disks and machines again", request: .reloadSources),
@@ -672,43 +730,46 @@ final class TUIApp {
                 .init(key: "q", label: "Quit", request: .quit),
             ])
         case .browser:
-            guard let current = browser?.current else {
+            guard let current = browser?.current, let path = browser?.currentPath else {
                 return Menu(title: "Browse", items: [.init(key: "q", label: "Back to the home menu", request: .back)])
             }
             let target = browser?.target
+            let name = TextCell.sanitize(target?.name ?? "")
             var items: [Menu.Item] = [
-                .init(key: "t", label: "File types across the whole scan", request: .none),
-                .init(key: "/", label: "Find folders by name…", request: .find(current)),
-                .init(key: "T", label: "Largest folders in here", request: .top(current)),
-                .init(key: "A", label: "Cold folders — untouched for 6 months", request: .aged(current)),
+                .init(key: "t", label: "File types across the whole scan", request: .showTypes),
+                .init(key: "/", label: "Find folders by name…", request: .find),
+                .init(key: "T", label: "Largest folders in here", request: .top),
+                .init(key: "A", label: "Cold folders — untouched for 6 months", request: .aged),
                 .init(key: "c", label: "Copy a briefing for an assistant", request: .copyBriefing),
             ]
             if let target {
-                items.insert(.init(key: "i", label: "What is \(target.name)?", request: .info(target)), at: 0)
+                items.insert(.init(key: "i", label: "What is \(name)?", request: .info(target)), at: 0)
                 items.append(.init(key: "o", label: "Reveal in Finder", request: .reveal(target)))
-                items.append(.init(key: "d", label: "Move \(target.name) to the Trash",
+                items.append(.init(key: "d", label: "Move \(name) to the Trash",
                                    request: .confirmDelete(target, permanently: false)))
-                items.append(.init(key: "D", label: "Delete \(target.name) permanently",
+                items.append(.init(key: "D", label: "Delete \(name) permanently",
                                    request: .confirmDelete(target, permanently: true)))
             }
-            items.append(.init(key: "r", label: "Re-read this folder from disk", request: .rescan(current)))
+            items.append(.init(key: "r", label: "Re-read this folder from disk", request: .rescan(path)))
             items.append(.init(key: "R", label: "Rescan everything", request: .rescanAll))
             if status.isScanning { items.append(.init(key: "", label: "Stop the scan", request: .cancelScan)) }
             items.append(.init(key: "q", label: "Back to the home menu", request: .back))
-            return Menu(title: current.name, items: items)
+            return Menu(title: TextCell.sanitize(current.name), items: items)
         case .results:
             var items: [Menu.Item] = []
-            if let target = results?.target, let node = target.folderNode {
-                items.append(.init(key: "⏎", label: "Go to \(target.name)", request: .goTo(node)))
-                items.append(.init(key: "i", label: "What is \(target.name)?", request: .info(target)))
-                items.append(.init(key: "d", label: "Move \(target.name) to the Trash",
+            if let target = results?.target {
+                let name = TextCell.sanitize(target.name)
+                items.append(.init(key: "⏎", label: "Go to \(name)", request: .goTo(target.path)))
+                items.append(.init(key: "i", label: "What is \(name)?", request: .info(target)))
+                items.append(.init(key: "d", label: "Move \(name) to the Trash",
                                    request: .confirmDelete(target, permanently: false)))
             }
             items.append(.init(key: "esc", label: "Back to the browser", request: .back))
             return Menu(title: results?.title ?? "Results", items: items)
         case .cleanup:
             return Menu(title: "Low-Hanging Fruits", items: [
-                .init(key: "space", label: "Pick the row under the cursor", request: .none),
+                .init(key: "space", label: "Pick the row under the cursor",
+                      request: cleanupScreen.selected.map { .toggle($0.id) } ?? .none),
                 .init(key: "a", label: "Pick every regenerable target", request: .toggleAll),
                 .init(key: "⏎", label: "Empty what is picked", request: .confirmClean),
                 .init(key: "r", label: "Measure again", request: .reloadCleanup),
@@ -769,21 +830,29 @@ final class TUIApp {
     func render(width: Int, height: Int) -> [String] {
         let width = max(width, 1)
         let height = max(height, 1)
+        if case .confirm(let question) = overlay {
+            questionShown = layout(question, width: width, height: height) != nil
+            if !questionShown {
+                overlay = nil
+                note = "This terminal is too small to show the whole question — enlarge it and ask again"
+            }
+        }
         var lines = [header(width: width), contextLine(width: width)]
-        let bodyHeight = max(0, height - 3)
+        let footer = self.footer(width: width, rows: max(1, min(3, height - 6)))
+        let bodyHeight = max(0, height - 2 - footer.count)
         // A screen that returns more (or fewer) lines than it was given must
         // not push the footer off the terminal.
         var rendered = body(width: width, height: bodyHeight)
         rendered = Array(rendered.prefix(bodyHeight))
         lines += rendered + Array(repeating: "", count: bodyHeight - rendered.count)
-        lines.append(footer(width: width))
+        lines += footer
         lines = Array(lines.prefix(height))
         if let overlay { lines = draw(overlay, over: lines, width: width) }
         while lines.count < height { lines.append("") }
         // The selected row is the one drawn in reverse video, wherever it is —
         // a list row, or an entry in the menu on top of it.
         cursorRow = lines.firstIndex { $0.contains("\u{1B}[7m") }
-        return Glyphs.ascii ? lines.map(Glyphs.asciify) : lines
+        return Glyphs.ascii ? lines.map { Glyphs.asciify($0) } : lines
     }
 
     private func body(width: Int, height: Int) -> [String] {
@@ -817,9 +886,13 @@ final class TUIApp {
             case .cleanup, .table:
                 facts = screenTitle
             case .browser, .results:
-                facts = status.isScanning
-                    ? "scanning… \(Format.seconds(status.elapsed))"
-                    : "scanned in \(Format.seconds(status.elapsed))"
+                let time = Format.seconds(status.elapsed)
+                switch status.phase {
+                case .scanning: facts = "scanning… \(time)"
+                case .cancelled: facts = "stopped after \(time)"
+                case .failed: facts = "failed after \(time)"
+                case .idle, .ready: facts = "scanned in \(time)"
+                }
                 // The caveat comes *before* the counts, not after: on an 80
                 // column terminal the tail is what gets cut, and "every total
                 // here is a floor" is the line that must survive. Same wording
@@ -831,7 +904,7 @@ final class TUIApp {
             }
         }
         guard width > TextCell.width(title) else { return Style.bold(TextCell.fit(title, width)) }
-        return Style.bold(title) + TextCell.fit("  " + facts, width - TextCell.width(title))
+        return Style.bold(title) + TextCell.fit("  " + TextCell.oneLine(facts), width - TextCell.width(title))
     }
 
     private var screenTitle: String {
@@ -856,9 +929,16 @@ final class TUIApp {
         }
     }
 
-    private func footer(width: Int) -> String {
+    /// The key legend, or the last note — over a few lines when it is long: the
+    /// end of "could not be moved to the Trash: …" is the reason.
+    private func footer(width: Int, rows: Int) -> [String] {
         if let note {
-            return Style.yellow(TextCell.fit("▸ " + note, width))
+            var lines = TextCell.wrap("▸ " + TextCell.oneLine(note), width)
+            if lines.count > rows {
+                lines = Array(lines.prefix(rows))
+                lines[rows - 1] += "…"
+            }
+            return lines.map { Style.yellow(TextCell.fit($0, width)) }
         }
         let hints: [String]
         switch route {
@@ -868,91 +948,167 @@ final class TUIApp {
         case .cleanup: hints = cleanupScreen.hints
         case .table: hints = tableScreen?.hints ?? []
         }
-        return Style.dim(TextCell.fit(hints.joined(separator: "   "), width))
+        return [Style.dim(TextCell.fit(hints.joined(separator: "   "), width))]
     }
 
     // MARK: Overlays
 
+    /// Under ~24 cells a frame costs more room than it gives.
+    private static let minimumFrameWidth = 24
+    /// Comfortable to read; more only when that saves the frame.
+    private static let proseWidth = 56
+
     private func draw(_ overlay: Overlay, over lines: [String], width: Int) -> [String] {
-        let box: [String]
+        let height = lines.count
+        let widest = max(1, width - 6) // what fits inside a frame
         switch overlay {
         case .help:
-            box = boxed(title: "Keys", lines: helpLines, width: width, accent: Style.cyan)
-        case .note(let title, let noteLines):
-            box = boxed(title: title, lines: noteLines, width: width, accent: Style.cyan)
+            return draw(title: "Keys", helpLines.map(Paragraph.prose), over: lines, width: width)
+        case .note(let title, let paragraphs):
+            return draw(title: title, paragraphs, over: lines, width: width)
+        case .failure(let paragraphs):
+            return draw(title: "That scan could not run", paragraphs, over: lines, width: width)
+        case .confirm(let question):
+            // `render` has just closed the ones that do not fit.
+            return layout(question, width: width, height: height).map { place($0, over: lines) } ?? lines
         case .menu(let menu):
             // Fitted here, before the selection style goes on: a styled string
             // cannot be cut afterwards without cutting an escape sequence.
-            let room = max(8, width - 8)
-            var items: [String] = []
-            for (index, item) in menu.items.enumerated() {
+            let framed = width >= Self.minimumFrameWidth && height >= 5
+            let room = framed ? widest : width
+            let shown = min(menu.items.count, max(1, height - (framed ? 3 : 1)))
+            let first = min(max(0, menu.selected - shown / 2), menu.items.count - shown)
+            var rows: [String] = []
+            for index in first..<(first + shown) {
+                let item = menu.items[index]
                 let key = item.key.isEmpty ? "   " : TextCell.padRight(item.key, 3)
-                let text = TextCell.fit(" \(key) \(TextCell.sanitize(item.label))", room)
-                items.append(index == menu.selected ? Style.reverse(text) : text)
+                let text = TextCell.fit(" \(key) \(TextCell.visible(item.label))", room)
+                rows.append(index == menu.selected ? Style.reverse(text) : text)
             }
-            box = boxed(title: menu.title, lines: items, width: width, accent: Style.cyan, preStyled: true)
-        case .confirm(let confirm):
-            box = boxed(title: confirm.title, lines: confirm.lines, width: width,
-                        accent: confirm.danger ? Style.boldRed : Style.yellow)
+            let title = TextCell.visible(menu.title)
+                + (shown < menu.items.count ? " (\(menu.selected + 1)/\(menu.items.count))" : "")
+            return place(framed ? boxed(title: title, rows: rows, width: width, accent: Style.cyan)
+                                : fullScreen([Style.bold(TextCell.fit(title, width))] + rows, height: height), over: lines)
         case .prompt(let prompt):
-            box = boxed(title: prompt.title,
-                        lines: ["", "› " + prompt.value + "█", "", prompt.hint, "", "⏎ go · esc cancel"],
-                        width: width, accent: Style.cyan)
+            let framed = width >= Self.minimumFrameWidth && height >= 6
+            let room = framed ? widest : width
+            // The end of it: that is where the typing happens.
+            let field = "› " + TextCell.fitLeading(TextCell.visible(prompt.value) + "█", max(1, room - 2))
+            let hints = [TextCell.fit(prompt.hint, room), TextCell.fit("⏎ go · esc cancel", room)]
+            guard framed else {
+                let rows = [Style.bold(TextCell.fit(prompt.title, width)), TextCell.fit(field, width)] + hints
+                return place(fullScreen(rows, height: height), over: lines)
+            }
+            let rows = height > 8 ? ["", field, "", hints[0], "", hints[1]] : [field] + hints
+            return place(boxed(title: prompt.title, rows: rows, width: width, accent: Style.cyan), over: lines)
         }
-        guard !box.isEmpty, lines.count > box.count else { return lines }
+    }
+
+    /// Something to read. Framed where it fits, over the whole screen where it
+    /// does not — never left out, with the next key closing a box nobody saw.
+    private func draw(title: String, _ paragraphs: [Paragraph], over lines: [String], width: Int) -> [String] {
+        let widest = max(1, width - 6)
+        if width >= Self.minimumFrameWidth {
+            for columns in [min(Self.proseWidth, widest), widest] {
+                let rows = wrapped(paragraphs, columns)
+                if rows.count + 2 < lines.count {
+                    return place(boxed(title: TextCell.oneLine(title), rows: rows, width: width, accent: Style.cyan), over: lines)
+                }
+            }
+        }
+        var rows = [Style.bold(TextCell.fit(TextCell.oneLine(title), width))]
+            + wrapped(paragraphs, width).map { TextCell.fit($0, width) }
+        if rows.count > lines.count, lines.count > 1 {
+            rows = rows.prefix(lines.count - 1) + [Style.dim(TextCell.fit("… enlarge the terminal for the rest", width))]
+        }
+        return place(fullScreen(rows, height: lines.count), over: lines)
+    }
+
+    /// The question as this terminal can show it: explained and framed, then
+    /// without the explanations, then over the whole screen. `nil` when even
+    /// that would leave out part of what is being answered.
+    private func layout(_ question: Confirm, width: Int, height: Int) -> [String]? {
+        let accent = question.danger ? Style.boldRed : Style.yellow
+        let widest = max(1, width - 6)
+        let title = TextCell.oneLine(question.title)
+        for (columns, framed, explained) in [(min(Self.proseWidth, widest), true, true), (widest, true, true),
+                                             (widest, true, false), (width, false, false)] {
+            if framed, width < Self.minimumFrameWidth { continue }
+            // A name too long for the frame's top line is written out inside.
+            let titled = framed && TextCell.width(title) + 2 <= widest
+            let asked = titled ? [] : TextCell.wrap(title, columns)
+            let facts = wrapped(question.facts, columns)
+            let details = explained && !question.details.isEmpty ? [""] + wrapped(question.details, columns) : []
+            let keys = (framed ? [""] : []) + TextCell.wrap(question.keys, columns)
+            var rows = facts + details + keys
+            guard (asked + rows).allSatisfy({ TextCell.width($0) <= columns }) else { continue }
+            let room = (framed ? height - 3 : height) - asked.count - rows.count
+            guard room >= 0 else { continue }
+
+            if !question.list.isEmpty {
+                let list = wrapped(question.list, columns)
+                var shown = list
+                questionScrollLimit = 0
+                if list.count + 1 > room {
+                    // Two lines go to the blank above and the count below.
+                    guard room >= 5 else { continue }
+                    questionScrollLimit = list.count - (room - 2)
+                    let first = min(question.scroll, questionScrollLimit)
+                    shown = Array(list[first..<(first + room - 2)])
+                    shown.append(TextCell.fit("↑↓ lines \(first + 1)–\(first + room - 2) of \(list.count)", columns))
+                }
+                rows = facts + [""] + shown + details + keys
+            }
+            guard framed else { return fullScreen(asked.map(accent) + rows, height: height) }
+            return boxed(title: titled ? title : "Confirm", rows: asked + rows, width: width, accent: accent)
+        }
+        return nil
+    }
+
+    /// Box text is untrusted: it quotes folder names back at the user, and tools'
+    /// messages. Written out before it is wrapped, or the wrapping would measure
+    /// something else than what is drawn.
+    private func wrapped(_ paragraphs: [Paragraph], _ columns: Int) -> [String] {
+        paragraphs.flatMap { paragraph -> [String] in
+            switch paragraph {
+            case .prose(let text):
+                return text.components(separatedBy: .newlines).flatMap { TextCell.wrap(TextCell.visible($0), columns) }
+            case .path(let path):
+                return TextCell.wrapPath(TextCell.sanitize(path), columns)
+            }
+        }
+    }
+
+    /// Without a frame, nothing may show around it: rows of the list underneath
+    /// would read as part of the question.
+    private func fullScreen(_ rows: [String], height: Int) -> [String] {
+        rows + Array(repeating: "", count: max(0, height - rows.count))
+    }
+
+    /// Whole lines replace whole lines of the screen underneath — overlaying
+    /// *part* of a line would mean reasoning about the SGR state already on it.
+    /// A frame is centred; what is too tall for one takes the screen.
+    private func place(_ rows: [String], over lines: [String]) -> [String] {
+        guard rows.count < lines.count else { return Array(rows.prefix(lines.count)) }
         var out = lines
-        let top = max(1, (lines.count - box.count) / 2)
-        for (index, line) in box.enumerated() where top + index < out.count {
-            out[top + index] = line
-        }
+        let top = max(1, (lines.count - rows.count) / 2)
+        for (index, row) in rows.enumerated() where top + index < out.count { out[top + index] = row }
         return out
     }
 
-    /// A centred box. Its lines replace whole lines of the screen underneath —
-    /// overlaying *part* of a line would mean reasoning about the SGR state
-    /// already on it.
-    private func boxed(title: String, lines: [String], width: Int,
-                       accent: (String) -> String, preStyled: Bool = false) -> [String] {
-        // Under ~24 cells a frame costs more room than it gives: the message
-        // is what matters, and a border drawn wider than the terminal is the
-        // one thing that would corrupt the screen.
-        let title = clean(title)
-        let lines = preStyled ? lines : lines.map(clean)
-        guard width >= 24 else {
-            return [Style.bold(TextCell.fit(title, width))]
-                + lines.map { TextCell.fit(plain($0), width) }
-        }
-        let inner = min(max(TextCell.width(title) + 2,
-                            lines.map { TextCell.width(plain($0)) }.max() ?? 0), max(8, width - 6))
+    /// A centred frame around rows already cut to fit it. Never drawn wider than
+    /// the terminal: that is the one thing that would corrupt the screen.
+    private func boxed(title: String, rows: [String], width: Int, accent: (String) -> String) -> [String] {
+        let inner = min(max(TextCell.width(title) + 2, rows.map(TextCell.displayWidth).max() ?? 0), max(8, width - 6))
         let left = String(repeating: " ", count: max(0, (width - inner - 4) / 2))
-        var out = [left + accent("┌─ " + TextCell.fit(title, inner - 1) + " "
-                                 + String(repeating: "─", count: max(0, inner - TextCell.width(TextCell.fit(title, inner - 1)) - 1)) + "┐")]
-        for line in lines {
-            let text = preStyled ? line : TextCell.fit(line, inner)
-            let padding = max(0, inner - TextCell.width(plain(text)))
-            out.append(left + accent("│") + " " + text + String(repeating: " ", count: padding) + " " + accent("│"))
+        let shown = TextCell.fit(title, inner - 1)
+        var out = [left + accent("┌─ " + shown + " "
+                                 + String(repeating: "─", count: max(0, inner - TextCell.width(shown) - 1)) + "┐")]
+        for row in rows {
+            let padding = String(repeating: " ", count: max(0, inner - TextCell.displayWidth(row)))
+            out.append(left + accent("│") + " " + row + padding + " " + accent("│"))
         }
         out.append(left + accent("└" + String(repeating: "─", count: inner + 2) + "┘"))
         return out
-    }
-
-    /// Box text is untrusted: titles and bodies quote folder names back at the
-    /// user, and one carrying an escape sequence would drive the terminal.
-    /// `TextCell.sanitize` answers "?" for an empty name, which a blank
-    /// separator line in a modal is not.
-    private func clean(_ text: String) -> String {
-        text.isEmpty ? "" : TextCell.sanitize(text)
-    }
-
-    private func plain(_ line: String) -> String {
-        line.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
-    }
-}
-
-private extension TUITarget {
-    /// The node behind a folder target — results rows are always folders.
-    var folderNode: FSNode? {
-        if case .folder(let node) = self { return node }
-        return nil
     }
 }

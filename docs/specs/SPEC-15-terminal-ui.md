@@ -31,7 +31,7 @@ The terminal does not reimplement scanning, deleting or cleaning. It drives `Sca
 | [TUIHome](../../Sources/SpaceMatters/TUI/TUIHome.swift), [TUIBrowser](../../Sources/SpaceMatters/TUI/TUIBrowser.swift), [TUIResults](../../Sources/SpaceMatters/TUI/TUIResults.swift), [TUICleanupScreen](../../Sources/SpaceMatters/TUI/TUICleanupScreen.swift) | screens: keys in, lines out | no |
 | [Terminal](../../Sources/SpaceMatters/TUI/Terminal.swift) | raw mode, alternate screen, size, bytes → `TerminalKey` | yes (the decoder is pure) |
 
-A screen never acts. It returns a `TUIRequest` — `.confirmDelete(target, permanently:)`, `.find(node)`, `.toggle(id)` — and `TUIApp` decides whether that needs a confirmation, a route change or a call into the host. Which is why the whole interface, deletion included, is tested as values against a fake host: 51 tests, no disk, no `kubectl`, no Trash.
+A screen never acts. It returns a `TUIRequest` — `.confirmDelete(target, permanently:)`, `.find`, `.toggle(id)` — and `TUIApp` decides whether that needs a confirmation, a route change or a call into the host. Which is why the whole interface, deletion included, is tested as values against a fake host: no disk, no `kubectl`, no Trash.
 
 The alternative — a second implementation of tree surgery for the terminal — is exactly how two views drift apart on the one operation that cannot be taken back.
 
@@ -57,7 +57,7 @@ Long operations — a delete, a clean, a `kubectl` round-trip, the probes — ru
 
 ### 2.4 Deleting, and what stands in front of it
 
-Phase 0 refused deletion on the grounds that "a keystroke in a terminal is not a fenced, journalled cleanup pass". The answer in phase 1 is not to loosen that bar but to clear it: the terminal calls `ScanController.remove(directory:permanently:)` and `CleanupController.cleanSelected()`, so it inherits every guard the window has — host scans only, never mid-scan, one structural operation at a time, epoch-checked across every suspension, aggregates and the file-type table corrected on the way back. The cleanup pass journals itself; `d` and `D` are journalled by the terminal (`terminal-trash` / `terminal-delete` in `cleanup.jsonl`), since `ScanController.remove` writes no trail of its own.
+Phase 0 refused deletion on the grounds that "a keystroke in a terminal is not a fenced, journalled cleanup pass". The answer in phase 1 is not to loosen that bar but to clear it: the terminal calls `ScanController.remove(_:permanently:origin:)` and `CleanupController.cleanSelected()`, so it inherits every guard the window has — host scans only, never mid-scan, one structural operation at a time, epoch-checked across every suspension, aggregates and the file-type table corrected on the way back. Both controllers journal what they remove; `d` and `D` appear as `terminal-trash` and `terminal-delete` in `cleanup.jsonl`. The rules common to every deletion are in [SPEC-16](SPEC-16-what-may-be-deleted.md).
 
 On top of that, the terminal adds its own:
 
@@ -65,7 +65,9 @@ On top of that, the terminal adds its own:
 |---|---|
 | `d` moves to the **Trash**; `D` deletes for good | the reversible path is the default and the easy keystroke |
 | the Trash takes `⏎`, permanent deletion only takes `y` | ⏎ is muscle memory; it must not be enough where nothing comes back |
-| the confirmation shows size **and** the resolved full path, wrapped rather than cut | the wrong `node_modules` is one row away |
+| the confirmation shows size **and** the resolved full path, wrapped rather than cut; a cleanup lists every target with its locations | the wrong `node_modules` is one row away |
+| shown whole or not asked: on a small terminal the question loses its explanations, then its frame, and is refused if the facts still do not fit | an answer to a question half off screen is a guess |
+| the target is resolved when the question opens, and that value is what gets removed | the live refresh can rebuild the tree underneath |
 | a confirmation is only answered by a key read **after it was drawn**: the rest of the read that opened it is dropped and the input queue flushed once it is on screen; while it is up, a read bringing more than one key is refused whole | a pasted `Do you have a minute?⏎` is `D` then `y` |
 | bracketed paste: a paste is text, taken by a text field and dropped everywhere else | a paste's letters are commands in the browser |
 | a folder never read (unreadable, or not reached) says "size unknown", never "0 B", and `D` refuses it; after a stopped scan sizes read "at least" | "0 B on disk" reads as "it is empty" |
@@ -99,23 +101,23 @@ On top of that, the terminal adds its own:
 - A folder no worker has read yet carries a trailing `…`: a placeholder that will fill in, not a small folder.
 - Columns drop by priority as the terminal narrows: files below 76 cells, written below 64, the bar below 50. Size, share and name always stay.
 
-Two consequences of rows that re-sort ten times a second: **the selection follows a node, not an index**, and **sizes are sampled once per sort** (a comparator that reads a moving atomic twice can disagree with itself).
+Two consequences of rows that re-sort ten times a second: **the selection follows a name, not an index** — nor a node, since a re-read builds the same folder again as another object. When what it was on is gone it goes to the row that took its place, never back to the top, and **sizes are sampled once per sort** (a comparator that reads a moving atomic twice can disagree with itself).
 
 ### 2.7 File names are untrusted bytes
 
-A folder named `\e]0;…\a\e[2J` would *drive* the terminal it is printed on. Control and format characters are dropped before display — in rows, in modal titles, in the action menu's labels, everywhere a name is quoted back. And a `Character` count is not a width: CJK and emoji take two cells, combining marks none. `TextCell` measures in cells, autowrap is off while the browser runs, and a modal that cannot fit a frame (under ~24 cells) drops the frame rather than drawing a border wider than the terminal.
+A folder named `\e]0;…\a\e[2J` would *drive* the terminal it is printed on. Control, format and invisible characters are written out (`\u{202E}`) before display — in rows, in modal titles, in the action menu's labels, everywhere a name or a tool's message is quoted back. Dropping them would show two different folders under one name, in a deletion prompt as anywhere else. And a `Character` count is not a width: CJK and emoji take two cells, combining marks none. `TextCell` measures in cells, autowrap is off while the browser runs, and a modal that cannot fit a frame takes the whole screen rather than drawing a border wider than the terminal.
 
-The *chrome* has the opposite problem. The bar's blocks, `…`, `·`, `—`, the arrows and the box drawing are East Asian **Ambiguous**: a terminal told to draw ambiguous characters wide (the common CJK setup) gives each of them two cells, and every line overflows. `SPACEMATTERS_TUI_ASCII=1` swaps them for ASCII — one cell for one cell, so a frame measured before the swap still fits after it. File names are never swapped: they are the user's data, and their width (Wide, not Ambiguous) is measured correctly.
+The *chrome* has the opposite problem. The bar's blocks, `…`, `·`, `—`, the arrows and the box drawing are East Asian **Ambiguous**: a terminal told to draw ambiguous characters wide (the common CJK setup) gives each of them two cells, and every line overflows. `SPACEMATTERS_TUI_ASCII=1` swaps them for ASCII — one cell for one cell, so a frame measured before the swap still fits after it. File names are never swapped: they are the user's data, and `–` turned into `-` is the name of a different file. The few characters the two share are written out as above.
 
 ### 2.8 The terminal is always given back
 
 Raw mode turns off signal generation, so Ctrl-C and Ctrl-D arrive as keys and quit through the normal path. Everything else that can end the process restores the terminal first:
 
 - **Handlers are installed before raw mode.** The window between the two is otherwise one where a crash leaves the shell raw with nobody left to fix it.
-- **Every fatal signal**, not just `SIGTERM`/`SIGHUP`: `SIGINT`, `SIGQUIT`, `SIGPIPE` and the crash signals (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGABRT`, `SIGSYS`, `SIGTRAP`). The handler restores, then **re-raises with the default disposition**, so the process dies of what actually killed it — `_exit(128 + signal)` would report a normal exit with a funny status and suppress the core dump.
+- **Every fatal signal**, not just `SIGTERM`/`SIGHUP`: `SIGINT`, `SIGQUIT`, `SIGPIPE`, `SIGUSR1`/`2`, the timer and limit signals (`SIGALRM`, `SIGXCPU`…) and the crash signals (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGABRT`, `SIGSYS`, `SIGTRAP`). They run on a **signal stack** of their own: a stack overflow is the one crash that leaves none to run on. The handler restores, then **re-raises with the default disposition**, so the process dies of what actually killed it — `_exit(128 + signal)` would report a normal exit with a funny status and suppress the core dump.
 - **The handler touches raw storage only.** The saved `termios` and the session flag live behind `UnsafeMutablePointer`s: reading a Swift `var` from a signal handler risks a dynamic exclusivity trap if the main thread is inside its accessor. The flag is cleared *after* the restore, so a second signal mid-restore repeats it instead of skipping it. The handled signals are blocked (`pthread_sigmask`) around `enter`/`leave`, where the state is half-written.
-- **Job control.** `SIGTSTP` gives the terminal back cooked and then suspends for real; `SIGCONT` re-enters raw mode and repaints from scratch, because the shell has been drawing over the screen meanwhile.
-- **`SIGWINCH`** is installed *without* `SA_RESTART`, so the frame loop's `poll` returns and the next frame is drawn at the new size.
+- **Job control.** Ctrl-Z stops the whole job, as the terminal itself would: a script that started the app must stop with it. Without a shell to bring it back (`ssh -t host SpaceMatters --tui`) it is ignored, and the footer says so. `SIGTSTP` gives the terminal back cooked and then suspends for real; `SIGCONT` re-enters raw mode and repaints from scratch, because the shell has been drawing over the screen meanwhile.
+- **`SIGWINCH`** writes to a pipe the frame loop's `poll` also watches. The kernel delivers it to whichever thread it likes, usually the main one, which would not interrupt a `poll` on another: the new size used to wait for the tick, up to a second.
 - If input disappears, the loop stops with a **non-zero** status instead of reporting a clean quit (in practice the pty closing sends `SIGHUP` first, and the process dies of that).
 
 `TERM` is checked too: `dumb` or unset is refused with exit 2, like a non-tty, rather than spraying escape sequences at something that will print them.
@@ -134,7 +136,7 @@ Raw mode turns off signal generation, so Ctrl-C and Ctrl-D arrive as keys and qu
 | `c` · `o` · `e` | copy a briefing · reveal in Finder · open |
 | `space` · `a` · `⏎` (cleanup) | pick a target · pick every regenerable one · empty them |
 | `m` · `?` · `q` · Ctrl-C | action menu · keys · back · quit |
-| Ctrl-Z, then `fg` | suspends with the terminal cooked, resumes repainted |
+| Ctrl-Z, then `fg` | suspends with the terminal cooked, resumes repainted (from a shell with job control) |
 
 The action menu (`m`) is also the legend: every entry shows the key that runs it from the screen below, and typing that key runs it from inside the menu.
 
@@ -144,7 +146,7 @@ The **footer** deliberately shows less than this table: one way to do each thing
 
 ### 4.1 Tests
 
-`swift test --filter TUITests` — 51 tests (283 in the suite). The key grammar (both cursor modes, modifiers, a sequence **cut by the read and carried to the next one**, `ESC q` as Meta rather than Esc, typed UTF-8); row ranking, the four sorts, and a selection that stays on its folder while the scan re-ranks the rows under it; the destructive paths (Trash asks then deletes, permanent refuses `⏎`, escape cancels, refusals mid-scan / on a VM scan / on the scan root, cleanup needs a pick then a `y`, quitting mid-job asks first); unreadable folders not reported as empty.
+`TUITests` for the interface, `TerminalSafetyTests` for what stands in front of a deletion, `TerminalHostTests` for the host against real controllers, `CommandLineTests` for the flags. The key grammar (both cursor modes, modifiers, a sequence **cut by the read and carried to the next one**, `ESC q` as Meta rather than Esc, typed UTF-8); row ranking, the four sorts, and a selection that stays on its folder while the scan re-ranks the rows under it; the destructive paths (Trash asks then deletes, permanent refuses `⏎`, escape cancels, refusals mid-scan / on a VM scan / on the scan root, cleanup needs a pick then a `y`, quitting mid-job asks first); unreadable folders not reported as empty.
 
 Two test shapes the review asked for:
 
@@ -168,7 +170,7 @@ Two test shapes the review asked for:
 | Terminal closed (pty master closed) | ✅ dies of `SIGHUP` — no longer a silent exit 0 |
 | `kill -TSTP` then `kill -CONT` | ✅ alternate screen left on stop, re-entered and repainted on resume |
 | `TERM=dumb` / `TERM` unset | ✅ exit 2 with a message pointing at `--scan` / `--briefing` |
-| `--tui -x` | ✅ usage, exit 2 (was: silently scanned `$HOME`) |
+| `--tui -x`, or any unknown flag | ✅ usage, exit 2 (was: silently scanned `$HOME`, or opened the window) |
 
 Not covered: a visual pass in Terminal.app/iTerm2 with an *ambiguous = wide* CJK profile (the reason `SPACEMATTERS_TUI_ASCII` exists), and ssh.
 

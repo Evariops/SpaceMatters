@@ -6,18 +6,38 @@ import Foundation
 /// Prints totals and timing, then exits. Lets the engine be validated without
 /// bringing up the GUI.
 enum HeadlessScan {
+    /// Why `path` cannot be the root of a scan; `nil` when it can. A file would
+    /// be scanned as a folder that cannot be opened: zero bytes, reported as a
+    /// success here and as a missing Full Disk Access in the terminal.
+    static func problem(withRoot path: String) -> String? {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else {
+            return "path does not exist: \(TextCell.visible(path))"
+        }
+        return isDirectory.boolValue ? nil : "not a folder: \(TextCell.visible(path))"
+    }
+
+    /// Why the volumes of `context` cannot be listed; `nil` when they can. The
+    /// queries themselves answer an unreachable cluster with empty lists, which
+    /// read as a healthy one that has no volumes.
+    static func problem(withContext context: String) -> String? {
+        guard let kubectl = VMProbe.locate("kubectl") else { return "kubectl not found" }
+        let probe = ProcessRunner.runSync(kubectl, ["--context", context, "get", "pvc", "-A", "-o", "name"])
+        return probe.ok ? nil : "could not read \(context): \(TextCell.oneLine(probe.diagnostic))"
+    }
+
+    private static func fail(_ message: String) -> Int32 {
+        FileHandle.standardError.write(Data("error: \(message)\n".utf8))
+        return 1
+    }
+
     /// Returns a process exit code so scripts/CI can tell a bad invocation from a
     /// clean scan (a nonexistent path used to "succeed" with exit 0).
     @discardableResult
     static func run(paths: [String]) -> Int32 {
-        guard !paths.isEmpty else {
-            print("usage: SpaceMatters --scan <path> [more paths ...]")
-            return 2
-        }
-        let fm = FileManager.default
-        for p in paths where !fm.fileExists(atPath: p) {
-            FileHandle.standardError.write(Data("error: path does not exist: \(p)\n".utf8))
-            return 1
+        guard !paths.isEmpty else { print(CommandLineRoute.usage); return 2 }
+        for path in paths {
+            if let problem = problem(withRoot: path) { return fail(problem) }
         }
 
         let root: FSNode
@@ -66,7 +86,7 @@ enum HeadlessScan {
             print("per root:")
             for child in root.children {
                 print(String(format: "  %-24@ %12@",
-                             child.name as NSString,
+                             TextCell.visible(child.name) as NSString,
                              Format.bytes(child.aggPhysical.load(ordering: .relaxed)) as NSString))
             }
         }
@@ -75,11 +95,17 @@ enum HeadlessScan {
         if !top.isEmpty {
             print("top types:")
             for row in top {
-                print(String(format: "  %-18@ %12@  (%@ files)", row.name as NSString,
+                print(String(format: "  %-18@ %12@  (%@ files)", TextCell.visible(row.name) as NSString,
                              Format.bytes(row.physical) as NSString, Format.count(row.count) as NSString))
             }
         }
-        return 0
+        return unreadableRoot(seeds)
+    }
+
+    /// The totals of a folder that would not open are zeros, not a result.
+    private static func unreadableRoot(_ seeds: [DirectoryScanner.Seed]) -> Int32 {
+        guard let locked = seeds.first(where: { $0.node.isUnreadable }) else { return 0 }
+        return fail("could not read \(TextCell.visible(locked.path)) — permission denied?")
     }
 
     /// Scan a path and print the LLM briefing (SPEC-14 §3.7) on stdout — the same
@@ -88,10 +114,7 @@ enum HeadlessScan {
     /// MCP server (SPEC-14 phase 2) grows out of.
     @discardableResult
     static func runBriefing(path: String, maxNodes: Int) -> Int32 {
-        guard FileManager.default.fileExists(atPath: path) else {
-            FileHandle.standardError.write(Data("error: path does not exist: \(path)\n".utf8))
-            return 1
-        }
+        if let problem = problem(withRoot: path) { return fail(problem) }
         let url = URL(fileURLWithPath: path)
         let root = FSNode(name: url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent, parent: nil)
         let seeds = [DirectoryScanner.Seed(path: url.path, node: root)]
@@ -115,7 +138,7 @@ enum HeadlessScan {
             elapsed: Date().timeIntervalSince(start),
             types: scanner.snapshotExtensions(limit: 15))
         print(TreeDigest.briefing(root: root, snapshot: snapshot, options: .init(maxNodes: maxNodes)))
-        return 0
+        return unreadableRoot(seeds)
     }
 
     /// Headless VM scan that prints rising counts as the stream arrives — proves
@@ -129,11 +152,10 @@ enum HeadlessScan {
             print("  \(m.runtime.rawValue) \(m.name) — \(m.running ? "running" : "stopped"), disk \(Format.bytes(m.diskBytes))")
         }
         guard let machine = machines.first(where: { $0.runtime.rawValue.lowercased() == runtime.lowercased() }) else {
-            FileHandle.standardError.write(Data("error: no \(runtime) machine found\n".utf8)); return 1
+            return fail("no \(runtime) machine found")
         }
         guard machine.running else {
-            FileHandle.standardError.write(Data("error: \(machine.runtime.rawValue) is not running — cannot scan\n".utf8))
-            return 1
+            return fail("\(machine.runtime.rawValue) is not running — cannot scan")
         }
 
         let vmScope: VMScope = (scope.lowercased() == "containers") ? .containers : .full
@@ -165,19 +187,16 @@ enum HeadlessScan {
                      Format.bytes(root.aggPhysical.load(ordering: .relaxed)),
                      Format.bytes(root.aggLogical.load(ordering: .relaxed))))
         for row in scanner.snapshotExtensions(limit: 6) {
-            print("  \(row.name): \(Format.bytes(row.physical)) (\(Format.count(row.count)) files)")
+            print("  \(TextCell.visible(row.name)): \(Format.bytes(row.physical)) (\(Format.count(row.count)) files)")
         }
-        if let failure = scanner.failure {
-            FileHandle.standardError.write(Data("error: \(failure)\n".utf8))
-            return 1
-        }
+        if let failure = scanner.failure { return fail(TextCell.oneLine(failure)) }
         return 0
     }
 
     @discardableResult
     static func runContainers() -> Int32 {
         guard let engine = ContainerProbe.detect().first else {
-            FileHandle.standardError.write(Data("error: no reachable container engine\n".utf8)); return 1
+            return fail("no reachable container engine")
         }
         print("engine: \(engine.displayName) (\(engine.executable))")
         let snap = ContainerQueries.fetchAll(engine)
@@ -187,12 +206,13 @@ enum HeadlessScan {
         }
         print("images: \(snap.images.count)")
         for img in snap.images.sorted(by: { $0.size > $1.size }).prefix(5) {
-            print("  \(img.name) [\(img.shortID)] \(Format.bytes(img.size)) inUse=\(img.inUse)")
+            print("  \(TextCell.visible(img.name)) [\(img.shortID)] \(Format.bytes(img.size)) inUse=\(img.inUse)")
         }
         if let biggest = snap.images.max(by: { $0.size < $1.size }) {
-            print("layers of \(biggest.name):")
+            print("layers of \(TextCell.visible(biggest.name)):")
             for layer in ContainerQueries.history(engine, imageID: biggest.id).prefix(8) {
-                print(String(format: "  %9@  %@", Format.bytes(layer.size) as NSString, String(layer.command.prefix(64)) as NSString))
+                print(String(format: "  %9@  %@", Format.bytes(layer.size) as NSString,
+                             TextCell.oneLine(String(layer.command.prefix(64))) as NSString))
             }
         }
         print("containers: \(snap.containers.count), volumes: \(snap.volumes.count)")
@@ -204,9 +224,10 @@ enum HeadlessScan {
         let contexts = K8sProbe.contexts()
         print("contexts: \(contexts.map { $0.isCurrent ? "\($0.name)*" : $0.name }.joined(separator: ", "))")
         guard let ctx = context ?? contexts.first(where: \.isCurrent)?.name ?? contexts.first?.name else {
-            FileHandle.standardError.write(Data("error: no kube context\n".utf8)); return 1
+            return fail("no kube context")
         }
         print("analyzing context: \(ctx)")
+        if let problem = problem(withContext: ctx) { return fail(problem) }
         var pvcs = K8sQueries.pvcs(context: ctx)
         let pods = K8sQueries.pods(context: ctx)
         let pvs = K8sQueries.pvs(context: ctx)

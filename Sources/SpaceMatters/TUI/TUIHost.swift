@@ -9,40 +9,41 @@ struct TUIFile: Equatable {
     let bytes: Int64
     let apparent: Int64
     /// Stored compressed by the filesystem: the gap between `apparent` and
-    /// `bytes` is compression, not holes. Carried through to `remove(file:)`,
-    /// which subtracts the gap from the matching aggregate.
+    /// `bytes` is compression, not holes.
     var compressed = false
+    /// Left in the cloud: neither.
+    var dataless = false
 
     var divergence: SizeDivergence? {
         let gap = max(0, apparent - bytes)
         return SizeDivergence.notable(onDisk: bytes, apparent: apparent,
-                                      sparseExcess: compressed ? 0 : gap,
+                                      sparseExcess: compressed || dataless ? 0 : gap,
                                       compressedExcess: compressed ? gap : 0)
     }
 }
 
 /// What an action applies to: a folder in the tree, or one of its files.
+///
+/// It carries its path, put together from the root down by the screen that
+/// shows it. The live watcher rebuilds folders while they are on screen, and a
+/// node that left the tree can no longer say where it was: the host looks the
+/// path up instead.
 enum TUITarget {
-    case folder(FSNode)
-    case file(TUIFile, in: FSNode)
+    case folder(FSNode, path: String)
+    case file(TUIFile, in: String)
 
     var name: String {
         switch self {
-        case .folder(let node): return node.name
+        case .folder(let node, _): return node.name
         case .file(let file, _): return file.name
         }
     }
 
-    var bytes: Int64 {
+    var path: String {
         switch self {
-        case .folder(let node): return node.sizeOnDisk
-        case .file(let file, _): return file.bytes
+        case .folder(_, let path): return path
+        case .file(let file, let folder): return TUIBrowser.path(file.name, in: folder)
         }
-    }
-
-    var isFolder: Bool {
-        if case .folder = self { return true }
-        return false
     }
 }
 
@@ -76,6 +77,9 @@ struct TUIStatus {
     var rootPath = ""
     var onDisk: Int64 = 0
     var elapsed: TimeInterval = 0
+    /// Moves whenever the tree may have changed — a scan filling in, a delete,
+    /// the live watcher.
+    var treeVersion: UInt64 = 0
     var files: Int64 = 0
     var folders: Int64 = 0
     var skipped: Int64 = 0
@@ -110,6 +114,8 @@ struct TUICleanupRow: Equatable {
     let name: String
     let category: String
     let note: String
+    /// What emptying it touches; none while it is still being looked for.
+    var paths: [String] = []
     /// Set when the vendor's own cleaner runs instead of file removal.
     let nativeLabel: String?
     /// False for the Trash and orphaned editor state: bytes that never come
@@ -195,17 +201,20 @@ enum TUIRequest {
     // Filesystem
     case info(TUITarget)
     case confirmDelete(TUITarget, permanently: Bool)
-    case rescan(FSNode)
+    /// Re-read the folder at this path.
+    case rescan(String)
     case rescanAll
     case cancelScan
     case copyBriefing
     case reveal(TUITarget)
     case open(TUITarget)
     /// Jump the browser to a folder (from a search result).
-    case goTo(FSNode)
-    case find(FSNode)
-    case top(FSNode)
-    case aged(FSNode)
+    case goTo(String)
+    case showTypes
+    // The queries, over the folder being browsed.
+    case find
+    case top
+    case aged
 
     // Home
     case start(TUISource)
@@ -247,13 +256,17 @@ protocol TUIHost: AnyObject {
     func goHome()
     func rescanAll()
     /// Re-read one folder from disk (SPEC-02 invalidation).
-    func rescan(_ node: FSNode)
+    func rescan(_ path: String)
     func cancelScan()
 
-    func files(in node: FSNode) -> [TUIFile]
-    func path(of node: FSNode) -> String?
+    /// The files directly inside the folder at `path`.
+    func files(in path: String) -> [TUIFile]
 
-    func delete(_ target: TUITarget, permanently: Bool)
+    /// What a deletion of `target` would remove, resolved now: the confirmation
+    /// shows it, and the answer acts on that same value whatever happens to the
+    /// tree in between. `nil` when it cannot be deleted from here.
+    func deletion(of target: TUITarget) -> ScanController.DeletionTarget?
+    func delete(_ target: ScanController.DeletionTarget, permanently: Bool)
     func copyBriefing()
     func reveal(_ path: String)
     func open(_ path: String)

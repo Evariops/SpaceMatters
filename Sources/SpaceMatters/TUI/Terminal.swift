@@ -39,9 +39,19 @@ enum Terminal {
     /// window between the two would otherwise leave the shell raw with no one
     /// left to restore it.
     static func enter() -> Bool {
+        // First touch of the storage the handlers share: it is allocated on
+        // first use, and that must not happen inside one of them.
+        resumeFlag.pointee = 0
+        resizeFlag.pointee = 0
+        // Only while the terminal is not ours. After a `kill -STOP` it still is,
+        // and saving again would keep our own raw settings as the ones to give
+        // back: the shell would be left raw by a perfectly normal quit.
+        if sessionFlag.pointee == 0 {
+            guard tcgetattr(STDIN_FILENO, savedTermios) == 0 else { return false }
+        }
+        openWakePipe()
         installHandlers()
         return withSignalsBlocked {
-            guard tcgetattr(STDIN_FILENO, savedTermios) == 0 else { return false }
             var raw = savedTermios.pointee
             raw.c_lflag &= ~tcflag_t(ECHO | ICANON | ISIG | IEXTEN)
             raw.c_iflag &= ~tcflag_t(IXON | ICRNL)
@@ -74,23 +84,55 @@ enum Terminal {
     /// True while the alternate screen is up.
     static var isActive: Bool { sessionFlag.pointee != 0 }
 
-    /// Ctrl-Z (or `kill -TSTP`) gave the terminal back and suspended us; `fg`
-    /// woke us up. Re-enter raw mode and tell the caller to repaint from
-    /// scratch — the shell has been drawing over our screen meanwhile.
+    /// We were stopped (Ctrl-Z, `kill -TSTP`, `kill -STOP`) and are running
+    /// again. Re-enter raw mode and tell the caller to repaint from scratch —
+    /// the shell has been drawing over our screen meanwhile, and it set the
+    /// terminal back to its own modes even when we could not.
     ///
-    /// Returns `true` when a resume actually happened.
+    /// Returns `true` when a resume actually happened. Never while a handler is
+    /// giving the terminal back on another thread: taking it again under it
+    /// would leave the shell raw.
     static func resumeIfNeeded() -> Bool {
-        guard resumeFlag.pointee != 0 else { return false }
-        resumeFlag.pointee = 0
-        installHandlers() // SIGTSTP was reset to the default to suspend for real
-        _ = enter()
+        guard handoverFlag.pointee == 0, resumeFlag.pointee != 0 else { return false }
+        _ = enter() // clears the flag, and puts back the handler SIGTSTP lost
         return true
     }
 
-    /// Ctrl-Z: stop the way the shell expects. The SIGTSTP handler gives the
-    /// terminal back first, and `resumeIfNeeded` takes it again on `fg`.
-    static func suspend() {
-        raise(SIGTSTP)
+    /// Whether a shell is there to bring us back. An interactive one gives each
+    /// job a process group of its own; in the session leader's group
+    /// (`ssh -t host SpaceMatters --tui`, a terminal window running only this)
+    /// a stop has no `fg` to end it, and the kernel discards it.
+    static var hasJobControl: Bool { getpgrp() != getsid(0) }
+
+    /// Ctrl-Z: give the terminal back and stop, the way the shell expects;
+    /// `resumeIfNeeded` takes it again on `fg`. `false`, with nothing touched,
+    /// when no shell would bring us back.
+    static func suspend() -> Bool {
+        guard hasJobControl else { return false }
+        // Before anything stops: the shell takes the terminal as soon as it sees
+        // one process of its job stopped, and changing its settings after that
+        // would stop us once more, on `fg`.
+        leave()
+        // The whole job, as the terminal itself does: were a script that started
+        // us left running, its shell would go on waiting for it.
+        kill(0, SIGTSTP)
+        // Whichever thread it is that handles it, this one has nothing to draw
+        // meanwhile. It stops here with the others, until `fg`.
+        for _ in 0..<1000 where resumeFlag.pointee == 0 { usleep(1000) }
+        resumeFlag.pointee = 1
+        return true
+    }
+
+    /// Give the calling thread a stack for its signal handlers. A stack overflow
+    /// is the one crash that leaves none to run them on: without this it kills
+    /// the process with the terminal still raw.
+    static func useSignalStack() {
+        let size = 1 << 17
+        var stack = stack_t()
+        stack.ss_sp = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
+        stack.ss_size = numericCast(size)
+        stack.ss_flags = 0
+        sigaltstack(&stack, nil)
     }
 
     /// Drop everything typed or pasted that has not been read yet — called
@@ -132,6 +174,9 @@ enum Terminal {
     /// rather than believe a half-written frame is on screen.
     @discardableResult
     static func draw(_ frame: [String], over previous: [String], width: Int, cursorRow: Int?) -> Bool {
+        // The terminal is being given back: anything written now lands in the
+        // shell's scrollback.
+        guard handoverFlag.pointee == 0 else { return false }
         let text = diff(frame, over: previous, width: width, cursorRow: cursorRow)
         return text.isEmpty ? true : output(text)
     }
@@ -234,13 +279,20 @@ enum Terminal {
         return keys
     }
 
-    /// One `poll` + `read`. `nil` when input is gone, `[]` on timeout.
+    /// One `poll` + `read`. `nil` when input is gone, `[]` on timeout — or when
+    /// a signal handler asked for a new frame through the wake pipe.
     private static func read(timeout: Int32) -> [UInt8]? {
-        var fds = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-        let ready = poll(&fds, 1, timeout)
+        var fds = [pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0),
+                   pollfd(fd: wakePipe[0], events: Int16(POLLIN), revents: 0)]
+        let ready = poll(&fds, 2, timeout)
         if ready < 0 { return errno == EINTR ? [] : nil }
         guard ready > 0 else { return [] }
-        guard fds.revents & Int16(POLLIN) != 0 else { return nil } // POLLHUP / POLLERR / POLLNVAL
+        if fds[1].revents != 0 {
+            var drained = [UInt8](repeating: 0, count: 64)
+            while Darwin.read(wakePipe[0], &drained, 64) > 0 {}
+        }
+        guard fds[0].revents != 0 else { return [] }
+        guard fds[0].revents & Int16(POLLIN) != 0 else { return nil } // POLLHUP / POLLERR / POLLNVAL
         var buffer = [UInt8](repeating: 0, count: 64)
         let capacity = buffer.count
         let n = Darwin.read(STDIN_FILENO, &buffer, capacity)
@@ -383,14 +435,27 @@ enum Terminal {
 
     // MARK: Signals
 
-    /// Signals that must not leave the terminal raw: the ones a user or a
-    /// supervisor sends, and the ones a crash raises. `SIGKILL`/`SIGSTOP`
-    /// cannot be caught — a `kill -9` is the one case the shell's own `reset`
-    /// is the answer to.
+    /// Signals that must not leave the terminal raw: every one whose default is
+    /// to end the process — sent by a user or a supervisor, raised by a crash or
+    /// by a limit. `SIGKILL` cannot be caught: a `kill -9` is the one case the
+    /// shell's own `reset` is the answer to.
     private static let fatalSignals: [Int32] = [
-        SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGPIPE,
+        SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGPIPE, SIGUSR1, SIGUSR2,
+        SIGALRM, SIGVTALRM, SIGPROF, SIGXCPU, SIGXFSZ,
         SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGBUS, SIGSEGV, SIGSYS,
     ]
+
+    /// A pipe the handlers write to and the frame loop's `poll` watches. The
+    /// kernel delivers a resize to whichever thread it likes, normally the main
+    /// one, and that does not interrupt a `poll` on another: the new size would
+    /// wait for the tick, up to a second with nothing moving.
+    private static func openWakePipe() {
+        guard wakePipe[0] < 0, pipe(wakePipe) == 0 else { return }
+        for end in 0...1 {
+            _ = fcntl(wakePipe[end], F_SETFL, O_NONBLOCK)
+            _ = fcntl(wakePipe[end], F_SETFD, FD_CLOEXEC)
+        }
+    }
 
     private static func installHandlers() {
         for signal in fatalSignals {
@@ -409,7 +474,8 @@ enum Terminal {
         var action = sigaction()
         action.__sigaction_u.__sa_handler = handler
         sigemptyset(&action.sa_mask)
-        action.sa_flags = restart ? Int32(SA_RESTART) : 0
+        // On the thread's own signal stack where it has one (`useSignalStack`).
+        action.sa_flags = Int32(SA_ONSTACK) | (restart ? Int32(SA_RESTART) : 0)
         sigaction(signal, &action, nil)
     }
 
@@ -434,10 +500,28 @@ enum Terminal {
 // if the main thread happens to be in its accessor. Pointers are written and
 // read directly, which is what makes the handler honest about being
 // async-signal-safe.
-private let savedTermios = UnsafeMutablePointer<termios>.allocate(capacity: 1)
-private let sessionFlag = UnsafeMutablePointer<sig_atomic_t>.allocate(capacity: 1)
-private let resumeFlag = UnsafeMutablePointer<sig_atomic_t>.allocate(capacity: 1)
-private let resizeFlag = UnsafeMutablePointer<sig_atomic_t>.allocate(capacity: 1)
+//
+// Zeroed as they are allocated: memory from `allocate` holds whatever was there
+// before, and a flag that starts out set means a resume that never happened.
+private let savedTermios = sharedCell(termios())
+private let sessionFlag = sharedCell(sig_atomic_t(0))
+private let resumeFlag = sharedCell(sig_atomic_t(0))
+private let resizeFlag = sharedCell(sig_atomic_t(0))
+/// Set while a handler gives the terminal back to stop or to die, so that the
+/// frame loop, on its own thread, neither draws on it nor takes it again.
+private let handoverFlag = sharedCell(sig_atomic_t(0))
+/// Read end, write end; -1 until opened.
+private let wakePipe: UnsafeMutablePointer<Int32> = {
+    let ends = UnsafeMutablePointer<Int32>.allocate(capacity: 2)
+    ends.initialize(repeating: -1, count: 2)
+    return ends
+}()
+
+private func sharedCell<T>(_ value: T) -> UnsafeMutablePointer<T> {
+    let cell = UnsafeMutablePointer<T>.allocate(capacity: 1)
+    cell.initialize(to: value)
+    return cell
+}
 
 /// Give the terminal back. `write` and `tcsetattr` are async-signal-safe; the
 /// flag is cleared *after* the restore, so a second signal landing mid-restore
@@ -452,10 +536,17 @@ private func restoreTerminal() {
     sessionFlag.pointee = 0
 }
 
+/// Make the frame loop's `poll` return now.
+private func wakeFrameLoop() {
+    var byte: UInt8 = 0
+    _ = write(wakePipe[1], &byte, 1)
+}
+
 /// Restore, then die of what actually killed us: re-raising with the default
 /// disposition reports a death by signal, where `_exit(128 + signal)` would
 /// claim a normal exit with a funny status and suppress the core dump.
 private func fatalSignalHandler(_ signal: Int32) {
+    handoverFlag.pointee = 1 // for good: the frame loop has nothing left to draw
     restoreTerminal()
     Darwin.signal(signal, SIG_DFL)
     raise(signal)
@@ -464,15 +555,35 @@ private func fatalSignalHandler(_ signal: Int32) {
 /// Ctrl-Z / `kill -TSTP`: hand the terminal back cooked, then suspend for
 /// real, so the shell prompt behaves and `fg` can bring us back.
 private func stopSignalHandler(_ signal: Int32) {
+    let savedErrno = errno
+    handoverFlag.pointee = 1
     restoreTerminal()
     Darwin.signal(SIGTSTP, SIG_DFL)
     raise(SIGTSTP)
+    // The signal is blocked while its own handler runs. Letting it through here
+    // stops the process on this very line, until `fg` — or not at all when no
+    // shell is there to resume it and the kernel discards the stop. The terminal
+    // was given back either way, so either way it has to be taken again.
+    var mask = sigset_t()
+    sigemptyset(&mask)
+    sigaddset(&mask, SIGTSTP)
+    pthread_sigmask(SIG_UNBLOCK, &mask, nil)
+    handoverFlag.pointee = 0
+    resumeFlag.pointee = 1
+    wakeFrameLoop()
+    errno = savedErrno
 }
 
 private func continueSignalHandler(_ signal: Int32) {
+    let savedErrno = errno
     resumeFlag.pointee = 1
+    wakeFrameLoop()
+    errno = savedErrno
 }
 
 private func windowSignalHandler(_ signal: Int32) {
+    let savedErrno = errno
     resizeFlag.pointee = 1
+    wakeFrameLoop()
+    errno = savedErrno
 }

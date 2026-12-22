@@ -60,13 +60,15 @@ No window to open — over `ssh`, or just faster than launching an app — the w
 /Applications/SpaceMatters.app/Contents/MacOS/SpaceMatters --tui ~      # straight to a folder
 ```
 
-With no path it opens the same menu the window's home screen shows: mounted disks, any path you type, Low-Hanging Fruits, Podman machines, the container engine, your `kubectl` contexts. Inside a scan it is the outline, filling in live: size, share, file count and last write per folder *and* per file, `s` to re-rank, `t` for file types, `i` for what a row actually is.
+With no path it opens the menu the window's home screen shows, minus SSH hosts: mounted disks, any path you type, Low-Hanging Fruits, Podman machines, the container engine, your `kubectl` contexts. Inside a scan it is the outline, filling in live: size, share, file count and last write per folder *and* per file, `s` to re-rank, `t` for file types, `i` for what a row actually is.
 
 `/` finds folders by name across the scan ("19 `node_modules`, 6.7 GiB between them"), `T` ranks the largest, `A` the ones nobody has written to in six months — the questions the MCP tools answer, without an assistant. `c` copies the briefing. `m` opens the action menu, which doubles as the key legend, and `?` shows the rest.
 
-**It deletes too.** `d` moves the selected row to the Trash, `D` deletes it for good, and the Low-Hanging Fruits screen empties the caches you tick — through the very same controllers and fences as the window, with a confirmation that names the size and the full path first, and every deletion recorded in `cleanup.jsonl`. Nothing is removed mid-scan, nothing on a VM or SSH scan, and permanent deletion will not take `⏎` for an answer. A confirmation only takes a key pressed after it is on screen: a paste, or keys typed ahead, cannot answer it.
+**It deletes too.** `d` moves the selected row to the Trash, `D` deletes it for good, and the Low-Hanging Fruits screen empties the caches you tick — through the very same controllers and fences as the window, with a confirmation that names the size and the full path first, or for a cleanup every location it will empty, and every deletion recorded in `cleanup.jsonl`. If the terminal is too small to show the whole question, it is not asked. Nothing is removed mid-scan, nothing on a VM or SSH scan, and permanent deletion will not take `⏎` for an answer. A confirmation only takes a key pressed after it is on screen: a paste, or keys typed ahead, cannot answer it.
 
-No curses, no TUI framework: plain terminal sequences, same binary, no extra dependency. Ctrl-Z and `fg` work, the terminal comes back cooked whatever kills the process, and `SPACEMATTERS_TUI_ASCII=1` swaps the box drawing and bars for ASCII if your terminal draws ambiguous-width characters wide.
+No curses, no TUI framework: plain terminal sequences, same binary, no extra dependency. Ctrl-Z and `fg` work from a shell with job control, the terminal comes back cooked whatever kills the process short of `kill -9`, and `SPACEMATTERS_TUI_ASCII=1` swaps the box drawing and bars for ASCII if your terminal draws ambiguous-width characters wide.
+
+For scripts, `--scan`, `--briefing`, `--volumes`, `--containers`, `--k8s` and `--vm-scan` print and exit; `--help` lists them. They exit 1 when something could not be read, and 2 on a mistyped flag.
 
 ## Download
 

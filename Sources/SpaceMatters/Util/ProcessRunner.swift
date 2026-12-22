@@ -76,6 +76,9 @@ enum ProcessRunner {
             process.environment = ProcessInfo.processInfo.environment
                 .merging(environment) { _, override in override }
         }
+        // Nothing here answers a prompt, and in `--tui` the inherited stdin is the
+        // keyboard: an `ssh` left holding it eats keystrokes meant for the app.
+        process.standardInput = FileHandle.nullDevice
         let outPipe = Pipe(), errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
@@ -93,6 +96,9 @@ enum ProcessRunner {
             process.environment = ProcessInfo.processInfo.environment
                 .merging(environment) { _, override in override }
         }
+        // Nothing here answers a prompt, and in `--tui` the inherited stdin is the
+        // keyboard: an `ssh` left holding it eats keystrokes meant for the app.
+        process.standardInput = FileHandle.nullDevice
         let outPipe = Pipe(), errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe

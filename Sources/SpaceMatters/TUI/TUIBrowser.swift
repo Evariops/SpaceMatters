@@ -65,11 +65,12 @@ struct TUIBrowser {
         }
     }
 
-    /// The selection follows a *node*, not an index: sizes keep moving while
+    /// The selection follows a *name*, not an index: sizes keep moving while
     /// the scan runs, rows re-sort ten times a second, and a highlight pinned to
-    /// "row 3" would slide onto another folder under the user's cursor.
+    /// "row 3" would slide onto another folder under the user's cursor. Nor a
+    /// node: a re-read builds the same folder again as another object.
     private enum Selection: Equatable {
-        case folder(FSNode)
+        case folder(String)
         case file(String)
         case ownFiles
     }
@@ -83,12 +84,16 @@ struct TUIBrowser {
     /// Files in the current folder, listed on demand by the host. Re-asked when
     /// the folder changes or its file count does — during a live scan that is
     /// exactly when a listing becomes stale.
-    private var listing: (node: ObjectIdentifier, count: Int64, files: [TUIFile])?
-    /// Supplies the current folder's files. Defaults to "none listed", which is
-    /// what a VM or SSH scan can offer: their paths are not this machine's.
-    var filesProvider: (FSNode) -> [TUIFile] = { _ in [] }
+    private var listing: (node: ObjectIdentifier, count: Int64, bytes: Int64, files: [TUIFile])?
+    /// Supplies the files of the folder at a path. Defaults to "none listed",
+    /// which is what a VM or SSH scan can offer: their paths are not this
+    /// machine's.
+    var filesProvider: (String) -> [TUIFile] = { _ in [] }
 
     private var selection: Selection?
+    /// What was on screen around the selection the last time it was there: once
+    /// it is gone, the row that takes its place is the one that followed it.
+    private var neighbours: [Selection] = []
     /// The rows of the last frame drawn — what the next key resolves against.
     private var displayed: [Row] = []
     private var scrollTop = 0
@@ -105,9 +110,11 @@ struct TUIBrowser {
     var current: FSNode { trail[trail.count - 1] }
 
     var currentPath: String {
-        let tail = trail.dropFirst().map(\.name)
-        guard !tail.isEmpty else { return rootPath }
-        return (rootPath == "/" ? "" : rootPath) + "/" + tail.joined(separator: "/")
+        trail.dropFirst().reduce(rootPath) { Self.path($1.name, in: $0) }
+    }
+
+    static func path(_ name: String, in folder: String) -> String {
+        (folder == "/" ? "/" : folder + "/") + name
     }
 
     /// What an action (delete, reveal, info) applies to right now.
@@ -115,8 +122,8 @@ struct TUIBrowser {
         let rows = visibleRows()
         guard !rows.isEmpty else { return nil }
         switch rows[selectedIndex(in: rows)].kind {
-        case .folder(let node): return .folder(node)
-        case .file(let file): return .file(file, in: current)
+        case .folder(let node): return .folder(node, path: Self.path(node.name, in: currentPath))
+        case .file(let file): return .file(file, in: currentPath)
         case .ownFiles, .moreFiles: return nil
         }
     }
@@ -180,44 +187,95 @@ struct TUIBrowser {
 
     private func selectedIndex(in rows: [Row]) -> Int {
         guard let selection else { return 0 }
-        return rows.firstIndex { row in
-            switch (row.kind, selection) {
-            case (.folder(let a), .folder(let b)): return a === b
-            case (.file(let a), .file(let name)): return a.name == name
-            case (.ownFiles, .ownFiles), (.moreFiles, .ownFiles): return true
-            default: return false
-            }
-        } ?? 0
+        if let index = rows.firstIndex(where: { Self.key($0) == selection }) { return index }
+        // Its file is in the listing being re-read: the row standing in for the
+        // files, never whatever is first.
+        return isListingPending ? rows.firstIndex { Self.key($0) == .ownFiles } ?? 0 : 0
     }
 
-    private mutating func select(_ row: Row) {
+    private static func key(_ row: Row) -> Selection {
         switch row.kind {
-        case .folder(let node): selection = .folder(node)
-        case .file(let file): selection = .file(file.name)
-        case .ownFiles, .moreFiles: selection = .ownFiles
+        case .folder(let node): return .folder(node.name)
+        case .file(let file): return .file(file.name)
+        case .ownFiles, .moreFiles: return .ownFiles
         }
     }
 
-    /// Pin the selection to the top row before the first frame is drawn.
-    /// Without it the highlight is "whatever is first *now*", and it slides
-    /// from folder to folder as the scan re-ranks them under the user.
-    private mutating func pinSelection(_ rows: [Row]) {
-        guard selection == nil, let first = rows.first else { return }
-        select(first)
+    /// The host has not handed over this folder's files yet.
+    private var isListingPending: Bool {
+        (listing?.files.isEmpty ?? true) && current.directFileCount > 0
     }
 
-    /// Pull the current folder's file listing. Cheap and idempotent: the host
-    /// caches it, and the count tag is what makes it live-scan safe.
+    /// Give the highlight a row that exists.
+    ///
+    /// Pinned to the top one before the first frame: without it the highlight is
+    /// "whatever is first *now*", and it slides from folder to folder as the
+    /// scan re-ranks them under the user. And once what it was on is gone —
+    /// deleted from here or by anyone — it goes to the row that took its place,
+    /// or the one above at the end of the list. Back to the top would put the
+    /// next `d` on the biggest folder there is.
+    private mutating func settleSelection(in rows: [Row]) {
+        let keys = rows.map(Self.key)
+        guard let wanted = selection else {
+            selection = keys.first
+            neighbours = keys
+            return
+        }
+        if !keys.contains(wanted) {
+            if case .file = wanted, isListingPending { return } // back in a frame or two
+            let at = neighbours.firstIndex(of: wanted) ?? 0
+            selection = neighbours.dropFirst(at).first(where: keys.contains)
+                ?? neighbours.prefix(at).last(where: keys.contains)
+                ?? keys.first
+        }
+        neighbours = keys
+    }
+
+    /// Follow the tree, then pull the current folder's file listing. Cheap and
+    /// idempotent: the host caches the listing, and the count and size it was
+    /// read at are what make it live-safe.
     mutating func refreshListing() {
+        followTree()
         let node = current
         let key = ObjectIdentifier(node)
         let count = node.directFileCount
+        let bytes = node.directFilesPhysical
         // An empty answer for a folder that has files is a listing still on
         // its way (the host enumerates off the main actor): ask again next
         // frame rather than keep the placeholder for good.
-        if let listing, listing.node == key, listing.count == count,
+        if let listing, listing.node == key, listing.count == count, listing.bytes == bytes,
            !(listing.files.isEmpty && count > 0) { return }
-        listing = (key, count, filesProvider(node))
+        listing = (key, count, bytes, filesProvider(currentPath))
+    }
+
+    /// Walk the trail down again from the root. A re-read, or the live watcher,
+    /// replaces folders by fresh objects and drops the ones that left the disk:
+    /// standing on the old ones would show, and offer to delete, a tree that is
+    /// no longer there. Same name in the same place: same folder. Gone: stop at
+    /// what is left above it.
+    private mutating func followTree() {
+        var fresh = [root]
+        for node in trail.dropFirst() {
+            let above = fresh[fresh.count - 1]
+            let children = above.children
+            guard let match = children.first(where: { $0 === node })
+                    ?? children.first(where: { $0.name == node.name }) else {
+                // Not read again yet: too early to say it is gone.
+                if !above.isScanned { return }
+                break
+            }
+            fresh.append(match)
+        }
+        if fresh.count < trail.count { leaveFolder() }
+        trail = fresh
+    }
+
+    private mutating func leaveFolder() {
+        selection = nil
+        neighbours = []
+        scrollTop = 0
+        listing = nil
+        displayed = []
     }
 
     // MARK: Keys
@@ -240,16 +298,16 @@ struct TUIBrowser {
             // only leaves once there is nowhere left to walk up to.
             if !back() { return .back }
         case .char("q"): return .back
-        case .char("t"): showTypes = true; typesScroll = 0
+        case .char("t"): openTypes()
         case .char("s"): sort = sort.next
-        case .char("/"): return .find(current)
-        case .char("T"): return .top(current)
-        case .char("A"): return .aged(current)
+        case .char("/"): return .find
+        case .char("T"): return .top
+        case .char("A"): return .aged
         case .char("i"): if let target { return .info(target) }
         case .char("c"): return .copyBriefing
         case .char("o"): if let target { return .reveal(target) }
         case .char("e"): if let target { return .open(target) }
-        case .char("r"): return .rescan(current)
+        case .char("r"): return .rescan(currentPath)
         case .char("R"): return .rescanAll
         case .char("d"), .delete: if let target { return .confirmDelete(target, permanently: false) }
         case .char("D"): if let target { return .confirmDelete(target, permanently: true) }
@@ -258,6 +316,11 @@ struct TUIBrowser {
         default: break
         }
         return .none
+    }
+
+    mutating func openTypes() {
+        showTypes = true
+        typesScroll = 0
     }
 
     private mutating func applyInTypes(_ key: TerminalKey) -> TUIRequest {
@@ -280,7 +343,8 @@ struct TUIBrowser {
     private mutating func move(by delta: Int, in rows: [Row]) {
         guard !rows.isEmpty else { return }
         let index = min(max(selectedIndex(in: rows) + delta, 0), rows.count - 1)
-        select(rows[index])
+        selection = Self.key(rows[index])
+        neighbours = rows.map(Self.key)
     }
 
     /// Enter the selected folder. `false` when the row is not a folder — the
@@ -288,10 +352,7 @@ struct TUIBrowser {
     private mutating func open(in rows: [Row]) -> Bool {
         guard !rows.isEmpty, case .folder(let node) = rows[selectedIndex(in: rows)].kind else { return false }
         trail.append(node)
-        selection = nil
-        scrollTop = 0
-        listing = nil
-        displayed = []
+        leaveFolder()
         return true
     }
 
@@ -300,38 +361,26 @@ struct TUIBrowser {
     @discardableResult
     private mutating func back() -> Bool {
         guard trail.count > 1 else { return false }
-        selection = .folder(trail.removeLast())
-        scrollTop = 0
-        listing = nil
-        displayed = []
+        let left = trail.removeLast().name
+        leaveFolder()
+        selection = .folder(left)
         return true
     }
 
     /// Jump straight to a folder found elsewhere (a search hit), with the
-    /// trail rebuilt so ← still walks back out the way the tree goes.
-    mutating func walk(to chain: [FSNode]) {
-        trail = [root] + chain
-        selection = nil
-        scrollTop = 0
-        listing = nil
-        displayed = []
-    }
-
-    /// Drop navigation that pointed into a subtree that no longer exists. Called
-    /// after a delete: the trail may be standing inside what was removed.
-    mutating func reconcile() {
-        var trimmed = [trail[0]]
-        for node in trail.dropFirst() {
-            guard trimmed.last?.children.contains(where: { $0 === node }) == true else { break }
-            trimmed.append(node)
+    /// trail rebuilt so ← still walks back out the way the tree goes. `false`,
+    /// and nothing moves, when there is no such folder in the tree any more.
+    mutating func walk(to path: String) -> Bool {
+        let base = rootPath == "/" ? "/" : rootPath + "/"
+        guard path.hasPrefix(base) else { return false }
+        var chain = [root]
+        for name in path.dropFirst(base.count).split(separator: "/") {
+            guard let next = chain[chain.count - 1].children.first(where: { $0.name == name }) else { return false }
+            chain.append(next)
         }
-        if trimmed.count != trail.count {
-            trail = trimmed
-            scrollTop = 0
-        }
-        selection = nil
-        listing = nil
-        displayed = []
+        trail = chain
+        leaveFolder()
+        return true
     }
 
     // MARK: Rendering
@@ -401,7 +450,7 @@ struct TUIBrowser {
     private mutating func listBody(width: Int) -> [String] {
         let columns = Columns(width: width)
         displayed = rows()
-        pinSelection(displayed)
+        settleSelection(in: displayed)
         var out = [Style.dim(TextCell.fit(line(size: "on disk", percent: "%", bar: "", files: "files",
                                                age: "written", name: "name", columns: columns), width))]
         guard listHeight > 0 else { return out }
@@ -452,7 +501,7 @@ struct TUIBrowser {
             name = TextCell.sanitize(node.name) + "/"
                 + (row.isUnreadable ? "  (unreadable)" : (row.isScanned ? "" : " …"))
         case .file(let file):
-            name = TextCell.sanitize(file.name) + (file.divergence != nil ? "  (sparse)" : "")
+            name = TextCell.sanitize(file.name) + (file.divergence.map { "  (\($0.label))" } ?? "")
         case .ownFiles(let count):
             name = "[\(Format.plural(count, "file")) here]"
         case .moreFiles(let count):

@@ -6,7 +6,7 @@ import Foundation
 ///
 /// The same `TreeQuery` walks the MCP tools and the digest use — a terminal
 /// user gets the assistant's questions without an assistant. Results are a
-/// snapshot: paths are resolved once, when the query runs, not per frame.
+/// snapshot: which folders answered, and where, is settled when the query runs.
 struct TUIResults {
 
     struct Hit {
@@ -58,7 +58,7 @@ struct TUIResults {
 
     var target: TUITarget? {
         guard hits.indices.contains(selectedIndex) else { return nil }
-        return .folder(hits[selectedIndex].node)
+        return .folder(hits[selectedIndex].node, path: hits[selectedIndex].path)
     }
 
     var title: String {
@@ -70,23 +70,41 @@ struct TUIResults {
     }
 
     func subtitle(width: Int) -> String {
-        var head = kind.summary(count: hits.count)
+        var head = TextCell.oneLine(kind.summary(count: hits.count))
         if !hits.isEmpty { head += " · \(Format.bytes(total)) between them" }
         return TextCell.fit(head + " · in " + TextCell.sanitize(scope), width)
     }
 
     var hints: [String] { ["↑↓ move", "⏎ go there", "d Trash", "i info", "esc back", "? help"] }
 
-    /// Drop hits that a delete detached from the tree, and keep the cursor in
-    /// range — the list outlives the folders it points at.
+    /// Follow the tree: point each hit at the folder now standing at its path,
+    /// and drop the ones that have none left — the list outlives the folders it
+    /// shows. The highlight stays on its hit, or goes to the one that follows
+    /// it, or to the last.
     ///
-    /// `live` is walked down from the root by the caller rather than tested
-    /// through `node.parent` here: `parent` is `unowned`, and a hit whose
-    /// *ancestor* was deleted holds the only strong reference left in the
-    /// subtree — reading its parent chain would trap on a freed node.
-    mutating func keep(_ live: Set<ObjectIdentifier>) {
-        hits = hits.filter { live.contains(ObjectIdentifier($0.node)) }
-        selectedIndex = min(selectedIndex, max(0, hits.count - 1))
+    /// Walked down from the root: a folder that was read again is another object
+    /// at the same path, and the one held here only knows that it was replaced.
+    mutating func follow(_ root: FSNode?, rootPath: String) {
+        // Hits share most of their ancestors: list each of those once.
+        var folders: [String: [String: FSNode]] = [:]
+        func node(at path: String) -> FSNode? {
+            if path == rootPath { return root }
+            guard !rootPath.isEmpty, path.hasPrefix(rootPath), let slash = path.lastIndex(of: "/") else { return nil }
+            let parent = slash == path.startIndex ? "/" : String(path[..<slash])
+            if folders[parent] == nil {
+                let children = node(at: parent)?.children ?? []
+                folders[parent] = Dictionary(children.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+            }
+            return folders[parent]?[String(path[path.index(after: slash)...])]
+        }
+        var kept: [Hit] = []
+        var selected = 0
+        for (index, hit) in hits.enumerated() {
+            if index == selectedIndex { selected = kept.count }
+            if let live = node(at: hit.path) { kept.append(Hit(node: live, path: hit.path)) }
+        }
+        hits = kept
+        selectedIndex = min(selected, max(0, kept.count - 1))
     }
 
     // MARK: Keys
@@ -101,7 +119,7 @@ struct TUIResults {
         case .home, .char("g"): move(by: -hits.count)
         case .end, .char("G"): move(by: hits.count)
         case .enter, .right, .char("l"):
-            if hits.indices.contains(selectedIndex) { return .goTo(hits[selectedIndex].node) }
+            if let target { return .goTo(target.path) }
         case .char("i"): if let target { return .info(target) }
         case .char("o"): if let target { return .reveal(target) }
         case .char("e"): if let target { return .open(target) }
@@ -180,7 +198,7 @@ struct TUITableScreen {
     var title: String { table?.title ?? "Loading…" }
 
     func subtitle(width: Int) -> String {
-        TextCell.fit(table?.subtitle ?? "querying…", width)
+        TextCell.fit(table.map { TextCell.oneLine($0.subtitle) } ?? "querying…", width)
     }
 
     var hints: [String] { ["↑↓ move", "r refresh", "esc back", "? help"] }
@@ -253,7 +271,7 @@ struct TUITableScreen {
         }
         if let footnote = table.footnote, out.count < listHeight {
             out.append("")
-            out.append(Style.dim(TextCell.fit("  " + footnote, width)))
+            out.append(Style.dim(TextCell.fit("  " + TextCell.oneLine(footnote), width)))
         }
         return out + Array(repeating: "", count: max(0, listHeight + 1 - out.count))
     }
@@ -266,7 +284,7 @@ struct TUITableScreen {
                         fraction: Double?, showBar: Bool) -> String {
         var text = ""
         for (index, column) in columns.enumerated() {
-            let cell = index < cells.count ? TextCell.sanitize(cells[index]) : ""
+            let cell = index < cells.count ? TextCell.visible(cells[index]) : ""
             if column.width == 0 {
                 text += "  " + cell
             } else {

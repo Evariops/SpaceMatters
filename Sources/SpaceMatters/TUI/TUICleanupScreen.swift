@@ -29,6 +29,9 @@ struct TUICleanupScreen {
             if state.lastFailures > 0 {
                 text += " · " + Format.plural(Int64(state.lastFailures), "item") + " could not be removed"
             }
+            if state.lastRefused > 0 {
+                text += " · " + Format.plural(Int64(state.lastRefused), "path") + " refused by the safety check"
+            }
             return TextCell.fit(text, width)
         }
     }
@@ -110,7 +113,7 @@ struct TUICleanupScreen {
         }
         if !state.issues.isEmpty {
             lines.append(("", .blank))
-            for issue in state.issues.prefix(3) { lines.append(("  ⚠︎ " + issue, .heading)) }
+            for issue in state.issues.prefix(3) { lines.append(("  ⚠︎ " + TextCell.oneLine(issue), .heading)) }
         }
 
         if let position = lines.firstIndex(where: { $0.kind.isSelected }) {
@@ -153,7 +156,7 @@ struct TUICleanupScreen {
         }
         var text = "  \(box) " + TextCell.padLeft(size, 10) + "  "
         let nameWidth = width >= 72 ? 28 : 22
-        text += TextCell.padRight(TextCell.fit(TextCell.sanitize(row.name), nameWidth), nameWidth)
+        text += TextCell.padRight(TextCell.fit(TextCell.visible(row.name), nameWidth), nameWidth)
         // The reason a row cannot be ticked outranks its description: it is the
         // only thing that explains why the bytes are staying.
         var detail: String
@@ -164,6 +167,6 @@ struct TUICleanupScreen {
         }
         if let native = row.nativeLabel { detail = "\(native) · " + detail }
         if !row.regenerable { detail = "not regenerable · " + detail }
-        return text + "  " + TextCell.sanitize(detail)
+        return text + "  " + TextCell.visible(detail)
     }
 }

@@ -1,71 +1,121 @@
 import SwiftUI
 import AppKit
 
-/// Entry point: route to a headless scan when `--scan <path>` is passed,
-/// otherwise launch the SwiftUI app.
+/// Entry point: route to what the command line asks for, otherwise launch the
+/// SwiftUI app.
 @main
 enum Entry {
     static func main() {
-        // Headless subcommands exit with a real status code (0 ok, 1 failure,
-        // 2 usage) so scripts can tell a broken run from a clean one — and a
-        // subcommand missing its argument prints usage instead of silently
-        // falling through to the GUI.
-        let args = CommandLine.arguments
-        if args.contains("--volumes") {
-            HeadlessScan.listVolumes()
-            exit(0)
+        // Everything but the window exits with a real status code (0 ok, 1
+        // failure, 2 usage) so scripts can tell a broken run from a clean one.
+        switch CommandLineRoute(arguments: Array(CommandLine.arguments.dropFirst())) {
+        case .window: SpaceMattersApp.main()
+        case .help: print(CommandLineRoute.usage)
+        case .version: print("SpaceMatters \(MCPServer.serverVersion)")
+        case .misuse(let problem):
+            FileHandle.standardError.write(Data("error: \(problem)\n\n\(CommandLineRoute.usage)\n".utf8))
+            exit(2)
+        case .volumes: HeadlessScan.listVolumes()
+        case .containers: exit(HeadlessScan.runContainers())
+        case .kubernetes(let context): exit(HeadlessScan.runK8s(context: context))
+        case .vmScan(let runtime, let scope): exit(HeadlessScan.runVM(runtime: runtime, scope: scope))
+        case .mcp(let root): exit(MCPRelay.run(rootPath: root))
+        case .terminal(let path): exit(TUI.run(path: path))
+        case .briefing(let path, let maxNodes): exit(HeadlessScan.runBriefing(path: path, maxNodes: maxNodes))
+        case .scan(let paths): exit(HeadlessScan.run(paths: paths))
         }
-        if args.contains("--containers") {
-            exit(HeadlessScan.runContainers())
+    }
+}
+
+/// What a command line asks for. A value, so that "a mistyped flag is an error"
+/// can be tested: the window opening instead is how someone concludes the flag
+/// worked.
+enum CommandLineRoute: Equatable {
+    case window
+    case help, version
+    case misuse(String)
+    case volumes, containers
+    case kubernetes(context: String?)
+    case vmScan(runtime: String, scope: String)
+    case mcp(root: String)
+    /// No path means the home menu — disks, machines, clusters and the cleanup
+    /// pass, as the window's splash offers. A path skips straight to browsing it.
+    case terminal(path: String?)
+    case briefing(path: String, maxNodes: Int)
+    case scan(paths: [String])
+
+    static let usage = """
+    usage: SpaceMatters                                  open the window
+           SpaceMatters --tui [path]                     the app in this terminal
+           SpaceMatters --scan <path> [more paths ...]   totals of one or more folders
+           SpaceMatters --briefing <path> [max-nodes]    the briefing for an assistant
+           SpaceMatters --volumes                        the mounted disks
+           SpaceMatters --containers                     what the container engine holds
+           SpaceMatters --k8s [context]                  the volumes of a Kubernetes cluster
+           SpaceMatters --vm-scan <podman|colima> [full|containers]
+           SpaceMatters --mcp [path]                     serve an assistant over stdio
+           SpaceMatters --version | --help
+    """
+
+    init(arguments: [String]) {
+        var rest = arguments[...]
+        // What macOS, Xcode and SwiftUI add when they launch the app: settings
+        // for the frameworks (`-NSDocumentRevisionsDebugMode YES`), not for us.
+        while let first = rest.first, Self.isForTheSystem(first) {
+            rest.removeFirst()
+            if let value = rest.first, !value.hasPrefix("-") { rest.removeFirst() }
         }
-        if let idx = args.firstIndex(of: "--k8s") {
-            let ctx = idx + 1 < args.count ? args[idx + 1] : nil
-            exit(HeadlessScan.runK8s(context: ctx))
+        guard let command = rest.popFirst() else { self = .window; return }
+        let operands = Array(rest)
+        if operands.contains(where: { $0 == "--help" || $0 == "-h" }) { self = .help; return }
+        self = Self.route(command, operands)
+    }
+
+    private static func isForTheSystem(_ argument: String) -> Bool {
+        ["-NS", "-Apple", "-psn_", "-com.apple.", "-_"].contains { argument.hasPrefix($0) }
+    }
+
+    private static func route(_ command: String, _ operands: [String]) -> CommandLineRoute {
+        func isWord(_ index: Int) -> Bool { operands.indices.contains(index) && !operands[index].hasPrefix("-") }
+        func bare(_ route: CommandLineRoute) -> CommandLineRoute {
+            operands.isEmpty ? route : .misuse("\(command) takes no argument")
         }
-        if let idx = args.firstIndex(of: "--vm-scan") {
-            guard idx + 1 < args.count else {
-                print("usage: SpaceMatters --vm-scan <podman|colima> [full|containers]")
-                exit(2)
+        switch command {
+        case "--help", "-h": return .help
+        case "--version": return bare(.version)
+        case "--volumes": return bare(.volumes)
+        case "--containers": return bare(.containers)
+        case "--k8s":
+            guard operands.isEmpty || operands.count == 1 && isWord(0) else { return .misuse("--k8s takes one context") }
+            return .kubernetes(context: operands.first)
+        case "--vm-scan":
+            guard (1...2).contains(operands.count), isWord(0) else { return .misuse("--vm-scan needs a runtime") }
+            let scope = operands.count > 1 ? operands[1].lowercased() : "full"
+            guard ["full", "containers"].contains(scope) else {
+                return .misuse("--vm-scan scans \"full\" or \"containers\", not \"\(operands[1])\"")
             }
-            let scope = idx + 2 < args.count ? args[idx + 2] : "full"
-            exit(HeadlessScan.runVM(runtime: args[idx + 1], scope: scope))
-        }
-        if let idx = args.firstIndex(of: "--mcp") {
-            // Defaults to the home directory: it holds the bytes a user can act
-            // on, and scanning "/" would spend the session's first minute on
-            // system files nobody is allowed to delete anyway.
-            let next = idx + 1 < args.count ? args[idx + 1] : nil
-            let root = (next?.hasPrefix("-") == false ? next : nil) ?? NSHomeDirectory()
-            exit(MCPRelay.run(rootPath: root))
-        }
-        if let idx = args.firstIndex(of: "--tui") {
-            // No path means the home menu — disks, machines, clusters and the
-            // cleanup pass, as the window's splash offers. A path skips
-            // straight to browsing it.
-            //
-            // A mistyped flag is a usage error, not a silent fallback: `--tui
-            // -recursive` quietly opening the menu is how someone concludes
-            // the flag worked. (`--mcp` above keeps its lenient parsing: its
-            // arguments come from an installed config, not from a keyboard.)
-            let rest = Array(args[(idx + 1)...])
-            guard rest.count <= 1, rest.first?.hasPrefix("-") != true else {
-                print("usage: SpaceMatters --tui [path]")
-                exit(2)
+            return .vmScan(runtime: operands[0], scope: scope)
+        case "--mcp":
+            // Lenient: its arguments come from an installed config, not from a
+            // keyboard. Defaults to the home directory: it holds the bytes a
+            // user can act on, and scanning "/" would spend the session's first
+            // minute on system files nobody is allowed to delete anyway.
+            return .mcp(root: isWord(0) ? operands[0] : NSHomeDirectory())
+        case "--tui":
+            guard operands.isEmpty || operands.count == 1 && isWord(0) else { return .misuse("--tui takes one path") }
+            return .terminal(path: operands.first)
+        case "--briefing":
+            guard (1...2).contains(operands.count) else { return .misuse("--briefing needs a path") }
+            guard operands.count > 1 else { return .briefing(path: operands[0], maxNodes: 300) }
+            guard let maxNodes = Int(operands[1]), maxNodes > 0 else {
+                return .misuse("\"\(operands[1])\" is not a number of nodes")
             }
-            exit(TUI.run(path: rest.first))
+            return .briefing(path: operands[0], maxNodes: maxNodes)
+        case "--scan":
+            return operands.isEmpty ? .misuse("--scan needs a path") : .scan(paths: operands)
+        default:
+            return .misuse("unknown argument \"\(command)\"")
         }
-        if let idx = args.firstIndex(of: "--briefing") {
-            guard idx + 1 < args.count else {
-                print("usage: SpaceMatters --briefing <path> [max-nodes]")
-                exit(2)
-            }
-            let nodes = idx + 2 < args.count ? Int(args[idx + 2]) ?? 300 : 300
-            exit(HeadlessScan.runBriefing(path: args[idx + 1], maxNodes: nodes))
-        }
-        if let idx = args.firstIndex(of: "--scan") {
-            exit(HeadlessScan.run(paths: Array(args[(idx + 1)...]))) // empty → usage, exit 2
-        }
-        SpaceMattersApp.main()
     }
 }
 

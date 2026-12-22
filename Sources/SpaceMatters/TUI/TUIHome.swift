@@ -105,6 +105,12 @@ struct TUIHome {
         return index
     }
 
+    /// What ⏎ does right now — the menu's first entry runs the same thing.
+    var selectedRequest: TUIRequest {
+        let items = self.items()
+        return items.isEmpty ? .none : items[selectedIndex(in: items)].request
+    }
+
     // MARK: Keys
 
     mutating func apply(_ key: TerminalKey) -> TUIRequest {
@@ -116,9 +122,7 @@ struct TUIHome {
         case .pageDown: move(by: max(1, listHeight - 1), in: items)
         case .home, .char("g"): move(by: -items.count, in: items)
         case .end, .char("G"): move(by: items.count, in: items)
-        case .enter, .right, .char("l"):
-            guard !items.isEmpty else { return .none }
-            return items[selectedIndex(in: items)].request
+        case .enter, .right, .char("l"): return selectedRequest
         case .char("/"): return .promptPath
         case .char("r"): return .reloadSources
         case .char("m"): return .menu
@@ -182,10 +186,10 @@ struct TUIHome {
 
     private func row(_ item: Item, width: Int) -> String {
         let labelWidth = width >= 64 ? 26 : 20
-        var text = "  " + TextCell.padRight(TextCell.fit(TextCell.sanitize(item.label), labelWidth), labelWidth)
+        var text = "  " + TextCell.padRight(TextCell.fit(TextCell.visible(item.label), labelWidth), labelWidth)
         if let fraction = item.fraction, width >= 56 {
             text += "  " + TextCell.bar(fraction, width: 10)
         }
-        return text + "  " + TextCell.sanitize(item.detail)
+        return text + "  " + TextCell.visible(item.detail)
     }
 }

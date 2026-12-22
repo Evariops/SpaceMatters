@@ -28,15 +28,10 @@ final class AppTUIHost: TUIHost {
     private var sourcesValue = TUISources()
     private var tables: [String: TUITable] = [:]
     private var tablesInFlight: Set<String> = []
-    /// Where a terminal deletion is recorded. Injectable, like the cleanup
-    /// controller's.
-    private let journal: (CleanupJournal.Entry) -> Void
 
-    init(scan: ScanController, cleanup: CleanupController,
-         journal: @escaping (CleanupJournal.Entry) -> Void = { CleanupJournal.append($0) }) {
+    init(scan: ScanController, cleanup: CleanupController) {
         self.scan = scan
         self.cleanupController = cleanup
-        self.journal = journal
     }
 
     // MARK: Sampling
@@ -55,6 +50,7 @@ final class AppTUIHost: TUIHost {
             s.rootPath = scan.rootPath
             s.onDisk = scan.totalPhysical
             s.elapsed = scan.elapsed
+            s.treeVersion = scan.version
             s.files = scan.fileCount
             s.folders = scan.dirCount
             s.skipped = scan.errorCount
@@ -99,7 +95,7 @@ final class AppTUIHost: TUIHost {
                 case .blocked(let reason): size = .blocked(reason)
                 }
                 return TUICleanupRow(id: row.id, name: row.item.name, category: row.item.category,
-                                     note: row.item.note, nativeLabel: row.nativeLabel,
+                                     note: row.item.note, paths: row.item.paths, nativeLabel: row.nativeLabel,
                                      regenerable: row.item.regenerable, size: size,
                                      selected: row.selected)
             }
@@ -157,57 +153,68 @@ final class AppTUIHost: TUIHost {
     func rescanAll() { onMain { [scan] in scan.rescan() } }
     func cancelScan() { onMain { [scan] in scan.cancel() } }
 
-    func rescan(_ node: FSNode) {
-        let name = node.name
-        job("Re-reading \(name)…") { [scan] in
-            let ok = await scan.invalidate(subtree: node)
-            return ok ? "Re-read \(name) from disk" : "Could not re-read \(name)"
+    func rescan(_ path: String) {
+        let name = TextCell.sanitize(URL(fileURLWithPath: path).lastPathComponent)
+        startJob("Re-reading \(name)…") { [scan] in
+            // Twice: the live refresh it waited for may have built that folder anew.
+            for _ in 0..<2 {
+                guard let node = Self.folder(at: path, in: scan) else { return "\(name) is no longer in the scan" }
+                if await scan.invalidate(subtree: node) { return "Re-read \(name) from disk" }
+            }
+            return "Could not re-read \(name)"
         }
     }
 
-    func files(in node: FSNode) -> [TUIFile] {
+    func files(in path: String) -> [TUIFile] {
         onMain { [scan] in
-            scan.filesIn(node).map {
-                TUIFile(name: $0.name, bytes: $0.physical, apparent: $0.logical, compressed: $0.compressed)
+            guard let node = Self.folder(at: path, in: scan) else { return [] }
+            return scan.filesIn(node).map {
+                TUIFile(name: $0.name, bytes: $0.physical, apparent: $0.logical,
+                        compressed: $0.compressed, dataless: $0.dataless)
             }
         }
     }
 
-    func path(of node: FSNode) -> String? { onMain { [scan] in scan.path(for: node) } }
+    /// The folder now standing at `path`. Every node the terminal shows was read
+    /// on an earlier frame, and the live watcher may have dropped or replaced it
+    /// since. Looked up from the root down, and used before the main actor does
+    /// anything else, it is in the tree.
+    ///
+    /// The lookup follows symbolic links on the disk, so its answer is checked:
+    /// a folder replaced by a link must not stand for the one it points to.
+    @MainActor
+    private static func folder(at path: String, in scan: ScanController) -> FSNode? {
+        guard let node = scan.node(at: path), scan.path(for: node) == path else { return nil }
+        return node
+    }
 
     // MARK: Destructive
 
-    /// Every terminal deletion goes to `cleanup.jsonl`, like a cleanup pass
-    /// does: a permanent delete typed in a terminal is the one that most
-    /// deserves a trail.
-    func delete(_ target: TUITarget, permanently: Bool) {
-        let verb = permanently ? "Deleting" : "Moving"
-        let done = permanently ? "Deleted" : "Moved to Trash"
-        let size = Format.bytes(target.bytes)
-        let name = target.name
-        job("\(verb) \(name)…") { [scan, journal] in
-            // Resolved before the removal detaches the node.
-            let path: String?
+    func deletion(of target: TUITarget) -> ScanController.DeletionTarget? {
+        onMain { [scan] in
             switch target {
-            case .folder(let node): path = scan.path(for: node)
-            case .file(let file, let parent): path = scan.path(for: parent).map { ($0 == "/" ? "" : $0) + "/" + file.name }
-            }
-            let ok: Bool
-            switch target {
-            case .folder(let node):
-                ok = await scan.remove(directory: node, permanently: permanently)
-            case .file(let file, let parent):
+            case .folder(_, let path):
+                return Self.folder(at: path, in: scan).flatMap { scan.deletionTarget(directory: $0) }
+            case .file(let file, let folder):
                 let item = ScanController.FileItem(name: file.name, logical: file.apparent,
-                                                   physical: file.bytes, compressed: file.compressed)
-                ok = await scan.remove(file: item, parent: parent, permanently: permanently)
+                                                   physical: file.bytes, compressed: file.compressed,
+                                                   dataless: file.dataless)
+                return Self.folder(at: folder, in: scan).flatMap { scan.deletionTarget(file: item, parent: $0) }
             }
-            var entry = CleanupJournal.Entry(targetID: permanently ? "terminal-delete" : "terminal-trash",
-                                             engine: permanently ? "unlink" : "trash",
-                                             paths: path.map { [$0] } ?? [name], bytesBefore: target.bytes)
-            if ok { entry.removed = 1 } else { entry.failed = 1 }
-            journal(entry)
-            return ok ? "\(done) — \(name) (\(size))"
-                      : "Could not remove \(name) — it may be locked, or in use"
+        }
+    }
+
+    /// The controller resolves the path again, journals and says what happened:
+    /// all this adds is the label and the last line.
+    func delete(_ target: ScanController.DeletionTarget, permanently: Bool) {
+        let name = TextCell.sanitize(target.name)
+        startJob("\(permanently ? "Deleting" : "Moving") \(name)…") { [scan] in
+            switch await scan.remove(target, permanently: permanently, origin: .terminal) {
+            case .removed:
+                return "\(permanently ? "Deleted" : "Moved to Trash") — \(name) (\(Format.bytes(target.bytes)))"
+            case .refused(let reason), .failed(let reason):
+                return reason
+            }
         }
     }
 
@@ -239,8 +246,12 @@ final class AppTUIHost: TUIHost {
         startJob("Emptying \(count) target\(count == 1 ? "" : "s") (\(expected))…") { [cleanupController] in
             await cleanupController.cleanSelected()
             let failures = cleanupController.lastFailures
+            let refused = cleanupController.lastRefused
+            let issues = cleanupController.lastNativeIssues.count
             var text = "Freed \(Format.bytes(cleanupController.lastFreed))"
-            if failures > 0 { text += " · \(failures) item\(failures == 1 ? "" : "s") could not be removed" }
+            if failures > 0 { text += " · \(Format.plural(Int64(failures), "item")) could not be removed" }
+            if refused > 0 { text += " · \(Format.plural(Int64(refused), "path")) refused by the safety check" }
+            if issues > 0 { text += " · \(Format.plural(Int64(issues), "target")) reported a problem, see the end of the list" }
             return text
         }
     }
@@ -351,6 +362,12 @@ enum TUITableBuilder {
     }
 
     private static func kubernetes(context: String) -> TUITable {
+        if let problem = HeadlessScan.problem(withContext: context) {
+            var table = TUITable()
+            table.title = "Kubernetes — \(context)"
+            table.subtitle = problem
+            return table
+        }
         var pvcs = K8sQueries.pvcs(context: context)
         var usage: [String: Int64] = [:]
         for node in K8sQueries.nodeNames(context: context) {
@@ -390,7 +407,7 @@ enum TUITableBuilder {
             let bytes = pvs.reduce(0) { $0 + $1.capacity }
             table.footnote = "\(pvs.count) released/available PVs — \(Format.bytes(bytes)) reclaimable"
         }
-        if pvcs.isEmpty { table.footnote = "No PVC in this context, or kubectl could not reach it." }
+        if pvcs.isEmpty { table.footnote = "No PVC in this context." }
         return table
     }
 
