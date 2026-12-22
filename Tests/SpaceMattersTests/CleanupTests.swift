@@ -38,7 +38,7 @@ import Synchronization
                              sourceLocation: SourceLocation = #_sourceLocation) async {
         let deadline = Date().addingTimeInterval(timeout)
         while c.state != .ready && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            pumpMainRunLoop()
             await Task.yield()
         }
         #expect(c.state == .ready, "timed out waiting for .ready, still \(c.state)",
@@ -399,8 +399,22 @@ import Synchronization
     @Test func reloadDuringCleanIsDeferredUntilBatchEnds() async throws {
         let (root, cache) = try Self.makeFixture()
         defer { try? FileManager.default.removeItem(at: root) }
-        let c = CleanupController(catalog: [Self.cleanable([cache.path])], allowedRoot: root.path,
-                                  journal: { _ in }) // fixtures must never write the user's journal
+        // A cleaner that waits to be told: a real removal can start and finish
+        // between two looks at the state.
+        let (hold, release) = AsyncStream<Void>.makeStream()
+        let c = CleanupController(
+            catalog: [Self.cleanable([cache.path])], allowedRoot: root.path,
+            nativeLookup: { _, _ in
+                NativeCleaner(binary: "/usr/bin/true", arguments: [], environment: [:], timeout: 5, label: "held")
+            },
+            nativeRunner: { _ in
+                for await _ in hold {}
+                for name in (try? FileManager.default.contentsOfDirectory(atPath: cache.path)) ?? [] {
+                    try? FileManager.default.removeItem(at: cache.appendingPathComponent(name))
+                }
+                return ProcessResult(stdout: Data(), stderr: Data(), exitCode: 0, timedOut: false)
+            },
+            journal: { _ in }) // fixtures must never write the user's journal
         c.load()
         await Self.waitForReady(c)
         c.toggle("test-cache")
@@ -410,6 +424,7 @@ import Synchronization
         c.load() // re-entering the mode mid-batch
         #expect(c.state == .cleaning) // rows/state untouched under the operation
 
+        release.finish()
         await batch.value
         await Self.waitForReady(c)
         // The deferred reload ran as a *fresh* load: it cleared the batch's
@@ -840,7 +855,7 @@ import Synchronization
         // The catalog row is measured while the search is still out…
         let deadline = Date().addingTimeInterval(60)
         while c.rows.first?.size == .pending && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            pumpMainRunLoop()
             await Task.yield()
         }
         #expect(c.rows.first?.size.isSelectable == true)
