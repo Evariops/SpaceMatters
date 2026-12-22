@@ -15,6 +15,14 @@
       "depNameTemplate": "zizmorcore/zizmor",
       "datasourceTemplate": "github-releases",
       "extractVersionTemplate": "^v(?<version>.*)$"
+    },
+    {
+      "description": "CI pins prek inline too (pipx run prek==X).",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": ["prek==(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "prek",
+      "datasourceTemplate": "pypi"
     }
   ],
   "packageRules": [
@@ -25,7 +33,7 @@
       "matchUpdateTypes": ["minor", "patch", "pin", "digest"]
     },
     {
-      "description": "The runner image is the SDK we build against: macOS 26 would opt the app into the new design language and leave no macOS 15 machine in CI. Deliberate bump only — see platforms in Package.swift for the actual deployment target.",
+      "description": "The runner image is the system the tests run on: macOS 15 is the oldest one the app supports (platforms in Package.swift), and bumping would leave no such machine in CI. It does not decide the SDK — the Xcode selected in ci.yml and release.yml does. Deliberate bump only.",
       "matchDatasources": ["github-runners"],
       "matchPackageNames": ["macos"],
       "enabled": false
