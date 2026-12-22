@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import Synchronization
 @testable import SpaceMatters
 
 /// Safety invariants of the Low-Hanging Fruits mode. Cleaning deletes real
@@ -537,14 +538,63 @@ import Foundation
         c.toggle("test-cache")
         await c.cleanSelected()
 
-        #expect(box.entries.count == 1)
-        let entry = try #require(box.entries.first)
+        // One line before the disk is touched, one after: a clean that never
+        // comes back still leaves the first.
+        #expect(box.entries.map(\.phase) == [.started, .finished])
+        let entry = try #require(box.entries.last)
         #expect(entry.targetID == "test-cache")
         #expect(entry.engine == "file")
         #expect(entry.paths == [cache.path])
         #expect(entry.bytesBefore >= 150_000)
         #expect(entry.bytesAfter == 0)
         #expect(entry.removed == 2 && entry.failed == 0 && entry.refused == 0)
+    }
+
+    /// The list can sit on screen for hours. An app opened since then blocks its
+    /// own cache at the moment that counts: nothing is removed, the row says
+    /// why, and the bytes still there are not reported as freed.
+    @Test func ownerAppOpenedAfterLoadingStopsTheClean() async throws {
+        let (root, cache) = try Self.makeFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let appOpen = Atomic<Bool>(false)
+        let box = JournalBox()
+        let c = CleanupController(
+            catalog: [Self.cleanable([cache.path])], allowedRoot: root.path,
+            blockedReason: { _, _ in appOpen.load(ordering: .relaxed) ? "The app is running" : nil },
+            journal: { box.entries.append($0) })
+        c.load()
+        await Self.waitForReady(c)
+        c.toggle("test-cache")
+        appOpen.store(true, ordering: .relaxed)
+        await c.cleanSelected()
+
+        #expect(FileManager.default.fileExists(atPath: cache.appendingPathComponent("a.bin").path))
+        #expect(c.rows.first?.size == .blocked("The app is running"))
+        #expect(c.lastNativeIssues.count == 1)
+        #expect(c.lastFreed == 0)
+        #expect(box.entries.map(\.phase) == [.finished])
+        #expect(box.entries.first?.diagnostic == "The app is running")
+        #expect(c.state == .ready)
+    }
+
+    /// A Maven repository can hold the only copy of a JAR installed by hand, so
+    /// it takes a click of its own.
+    @Test func mavenRepositoryIsNeverSweptUp() throws {
+        let catalog = CleanupEngine.catalog(home: "/home/x")
+        #expect(catalog.filter { !$0.regenerable }.map(\.id).sorted() == ["maven", "trash"])
+    }
+
+    /// pnpm's global virtual store is linked into by projects: without pnpm
+    /// itself to prune it, emptying the files would break every one of them.
+    @Test func pnpmStoreThatProjectsLinkIntoIsRecognised() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("sm-pnpm-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: home) }
+        let store = home.appendingPathComponent("Library/pnpm/store")
+        try fm.createDirectory(at: store.appendingPathComponent("v10/files"), withIntermediateDirectories: true)
+        #expect(!CleanupEngine.pnpmLinksIntoStore([store.path]))
+        try fm.createDirectory(at: store.appendingPathComponent("v10/links/react"), withIntermediateDirectories: true)
+        #expect(CleanupEngine.pnpmLinksIntoStore([store.path]))
     }
 
     /// The journal file is append-only JSONL, one decodable entry per line.
@@ -566,6 +616,22 @@ import Foundation
         let decoded = try decoder.decode(CleanupJournal.Entry.self, from: Data(lines[0].utf8))
         #expect(decoded.targetID == "npm")
         #expect(decoded.bytesBefore == 42)
+    }
+
+    /// Nobody prunes a journal, so it bounds itself: one previous file is kept.
+    @Test func journalRotatesInsteadOfGrowingForever() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("sm-journal-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: dir) }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("cleanup.jsonl")
+        try Data(count: Int(CleanupJournal.maxFileBytes) + 1).write(to: file)
+
+        let entry = CleanupJournal.Entry(targetID: "npm", engine: "file", paths: ["/x"], bytesBefore: 42)
+        CleanupJournal.append(entry, directory: dir)
+
+        #expect(try Data(contentsOf: file).count < 1024)
+        #expect(fm.fileExists(atPath: dir.appendingPathComponent("cleanup.1.jsonl").path))
     }
 
     /// An empty target stays where it is and says so: a row vanishing mid-load

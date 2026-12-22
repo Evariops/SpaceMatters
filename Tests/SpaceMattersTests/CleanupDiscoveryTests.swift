@@ -54,6 +54,76 @@ import Testing
         #expect(!hits.contains(root.appendingPathComponent("Tool/obj").path))
     }
 
+    /// A solution at the repository root explains nothing: it builds no output of
+    /// its own, and the `bin/` beside it is where teams keep their scripts.
+    @Test func solutionFileDoesNotExplainABin() throws {
+        let root = try Self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeFile(root, "Repo/Api.sln")
+        try Self.makeFile(root, "Repo/bin/deploy.sh")
+        try Self.makeFile(root, "Repo/bin/.env.local")
+        try Self.makeFile(root, "Repo/src/Api/Api.csproj")
+        try Self.makeFile(root, "Repo/src/Api/bin/Debug/net9.0/Api.dll")
+
+        let hits = CleanupDiscovery.walkForArtifacts(home: root.path).map(\.path)
+
+        #expect(hits == [root.appendingPathComponent("Repo/src/Api/bin").path])
+        guard case .protected = CleanupDiscovery.classify(
+            root.appendingPathComponent("Repo/bin").path, home: root.path)
+        else { Issue.record("a hand-written bin/ must not be offered"); return }
+    }
+
+    /// The marker is necessary, not sufficient: with a project file right beside
+    /// it, `bin/` is still only offered when a build could have written all of
+    /// it. The directory goes as a whole and for good, so one foreign file is
+    /// enough to keep it.
+    @Test(arguments: [
+        ("bin", ["deploy.sh"], false),
+        ("bin", ["Debug/net9.0/App.dll", "deploy.sh"], false),
+        ("bin", ["App.dll", ".env.local"], false),
+        ("bin", ["settings.json"], false),
+        ("bin", ["scripts/seed.sql"], false),
+        ("obj", ["models/chair.obj"], false),
+        ("bin", ["App.dll", "App.pdb", "App.dll.config"], true),
+        // Content files a build copied: whatever they are, the build has them.
+        ("bin", ["Release/net9.0/seed.sh"], true),
+        ("bin", ["Staging/net9.0/App.dll", "fr/App.resources.dll"], true),
+        ("obj", ["project.assets.json", "App.csproj.nuget.g.props", "Debug/net9.0/App.dll"], true),
+    ])
+    func onlyWhatABuildWritesIsOffered(name: String, files: [String], offered: Bool) throws {
+        let root = try Self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeFile(root, "App/App.csproj")
+        for file in files { try Self.makeFile(root, "App/\(name)/\(file)") }
+        let path = root.appendingPathComponent("App/\(name)").path
+
+        #expect(CleanupDiscovery.walkForArtifacts(home: root.path).map(\.path) == (offered ? [path] : []))
+        // `explain` and the re-check at clean time reach the same verdict.
+        #expect(CleanupDiscovery.stillQualifies(path, as: .projectArtifact) == offered)
+        if case .cleanable = CleanupDiscovery.classify(path, home: root.path) {
+            #expect(offered)
+        } else {
+            #expect(!offered)
+        }
+    }
+
+    /// The list can stay on screen for days. What made a path a candidate is
+    /// asked again when it is about to go.
+    @Test func whatChangedSinceDiscoveryIsKept() throws {
+        let root = try Self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeFile(root, "App/App.csproj")
+        try Self.makeFile(root, "App/bin/App.dll")
+        let targets = CleanupDiscovery.projectArtifacts(home: root.path)
+        let dotnet = try #require(targets.first { $0.id == "dotnet-artifacts" })
+
+        try Self.makeFile(root, "App/bin/deploy.sh")
+        let result = CleanupEngine.clean(dotnet, allowedRoot: root.path)
+
+        #expect(result == CleanupEngine.CleanResult(removed: 0, failed: 1, refused: 0))
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("App/bin/deploy.sh").path))
+    }
+
     /// The refusal that justifies the marker rule existing. A Python virtualenv
     /// keeps `python`, `pip` and `activate` in `bin/` — a `find -name bin` sweep
     /// over a developer's home destroys every virtualenv on the disk. Checked
@@ -204,6 +274,65 @@ import Testing
         #expect(target.regenerable == false)
         #expect(target.removal == .directory)
         #expect(target.ownerBundleID == "com.microsoft.VSCode")
+    }
+
+    /// An unplugged drive looks exactly like a deleted project to a plain
+    /// existence test. What is at stake is conversation history, so "cannot be
+    /// asked" must never read as "gone".
+    @Test func workspacesOnADiskThatIsNotThereAreKept() throws {
+        let root = try Self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        typealias Discovery = CleanupDiscovery
+
+        // A volume that is not mounted.
+        let volume = "/Volumes/not-plugged-in-\(UUID().uuidString)"
+        #expect(Discovery.isOnMissingVolume(volume + "/client"))
+        #expect(Discovery.workspaceState(ofProjectAt: volume + "/client") == .unknown)
+        // The same drive reached through a link in the home.
+        try fm.createSymbolicLink(atPath: root.path + "/work", withDestinationPath: volume)
+        #expect(Discovery.workspaceState(ofProjectAt: root.path + "/work/client") == .unknown)
+        // A mount point with nothing mounted on it is an empty folder.
+        let mountPoint = try Self.makeDir(root, "mnt/nas")
+        #expect(Discovery.workspaceState(ofProjectAt: mountPoint.path + "/client") == .unknown)
+
+        // Whereas a folder missing from a place that is there really is gone.
+        _ = try Self.makeDir(root, "sources/other")
+        #expect(Discovery.workspaceState(ofProjectAt: root.path + "/sources/deleted") == .orphaned)
+        #expect(Discovery.workspaceState(ofProjectAt: root.path + "/sources/deleted/nested") == .orphaned)
+        #expect(Discovery.workspaceState(ofProjectAt: root.path + "/sources/other") == .live)
+
+        // End to end: nothing offered, and `explain` does not call it dead.
+        let storage = "Library/Application Support/Code/User/workspaceStorage"
+        try Self.makeFile(root, "\(storage)/aaa/workspace.json", bytes: 0)
+        try #"{"folder":"file://\#(volume)/client"}"#.write(
+            toFile: root.appendingPathComponent("\(storage)/aaa/workspace.json").path,
+            atomically: true, encoding: .utf8)
+        #expect(Discovery.orphanedWorkspaceStorage(home: root.path).isEmpty)
+        guard case .protected(let reason) = Discovery.classify(
+            root.appendingPathComponent("\(storage)/aaa").path, home: root.path)
+        else { Issue.record("an unreachable workspace must not be offered"); return }
+        #expect(reason.contains("not connected"))
+    }
+
+    /// A project that came back (the drive was plugged in again, a branch was
+    /// cloned again) takes its editor state off the list, even once listed.
+    @Test func workspaceThatCameBackIsKeptAtCleanTime() throws {
+        let root = try Self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try Self.makeDir(root, "sources/other")
+        let storage = "Library/Application Support/Code/User/workspaceStorage"
+        try Self.makeFile(root, "\(storage)/aaa/workspace.json", bytes: 0)
+        try #"{"folder":"file://\#(root.path)/sources/client"}"#.write(
+            toFile: root.appendingPathComponent("\(storage)/aaa/workspace.json").path,
+            atomically: true, encoding: .utf8)
+        let target = try #require(CleanupDiscovery.orphanedWorkspaceStorage(home: root.path).first)
+
+        _ = try Self.makeDir(root, "sources/client")
+        let result = CleanupEngine.clean(target, allowedRoot: root.path)
+
+        #expect(result.removed == 0 && result.failed == 1)
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("\(storage)/aaa").path))
     }
 
     /// Fails closed on anything it cannot resolve. A malformed or absent

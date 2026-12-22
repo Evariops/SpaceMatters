@@ -21,7 +21,9 @@ import Foundation
 /// home hits Python virtualenv `bin/` directories (where `python`, `pip` and
 /// `activate` live) and Go output directories holding compiled binaries. The
 /// marker rule is what tells those apart from MSBuild output, and it is cheap:
-/// one directory read of the parent.
+/// one directory read of the parent. It is not enough on its own for `bin` and
+/// `obj`: a repository can keep its own scripts in `bin/` with a project file
+/// right beside it, so their content must look like a build's too.
 ///
 /// Discovery never widens the safety fence — `CleanupEngine.passesFence` still
 /// gates every path, and cleaning still runs through `CleanupEngine.clean`. It
@@ -96,7 +98,9 @@ enum CleanupDiscovery {
 
     /// A build-output directory name, and the project files that would explain
     /// finding one. A directory qualifies only when its *parent* contains at
-    /// least one matching marker.
+    /// least one matching marker. A solution (`.sln`) is not one: it lists
+    /// projects and builds nothing itself, and it sits at the repository root,
+    /// where a `bin/` is as likely to be the team's own scripts.
     struct ArtifactRule {
         let directory: String
         let markers: [String]
@@ -118,8 +122,8 @@ enum CleanupDiscovery {
     /// marker-gated for that reason — including the unambiguous ones, so the
     /// invariant holds by construction rather than by which name we trusted.
     static let artifactRules: [ArtifactRule] = [
-        ArtifactRule(directory: "bin", markers: [".csproj", ".fsproj", ".vbproj", ".sln", ".slnx"]),
-        ArtifactRule(directory: "obj", markers: [".csproj", ".fsproj", ".vbproj", ".sln", ".slnx"]),
+        ArtifactRule(directory: "bin", markers: [".csproj", ".fsproj", ".vbproj"]),
+        ArtifactRule(directory: "obj", markers: [".csproj", ".fsproj", ".vbproj"]),
         ArtifactRule(directory: "target", markers: ["Cargo.toml"]),
         // Six months. Long enough that the project is genuinely dormant rather
         // than merely between installs, and it is the threshold that matches
@@ -182,7 +186,7 @@ enum CleanupDiscovery {
             id: "cold-node-modules", name: "Cold node_modules", category: "JavaScript",
             icon: "shippingbox.circle",
             note: "Projects with no install for 6 months. `npm install` restores each — needs network.",
-            paths: paths, removal: .directory,
+            paths: paths, removal: .directory, proof: .projectArtifact,
             locationLabel: "\(paths.count) project\(paths.count == 1 ? "" : "s")")
     }
 
@@ -191,7 +195,7 @@ enum CleanupDiscovery {
             id: "dotnet-artifacts", name: ".NET build output", category: ".NET",
             icon: "hammer.fill",
             note: "bin/ and obj/ next to a project file. Recreated by the next build.",
-            paths: paths, removal: .directory,
+            paths: paths, removal: .directory, proof: .projectArtifact,
             locationLabel: "\(paths.count) folders")
     }
 
@@ -200,7 +204,7 @@ enum CleanupDiscovery {
             id: "cargo-artifacts", name: "Cargo build output", category: "Rust & Go",
             icon: "wrench.and.screwdriver.fill",
             note: "target/ next to a Cargo.toml. Recreated by the next build.",
-            paths: paths, removal: .directory,
+            paths: paths, removal: .directory, proof: .projectArtifact,
             locationLabel: "\(paths.count) folders")
     }
 
@@ -241,7 +245,7 @@ enum CleanupDiscovery {
                 // stops here — whether the directory is a hit, too warm to
                 // offer, or simply pruned, nothing inside it is a candidate.
                 if let rule = rulesByName[entry] {
-                    if names.contains(where: { matches($0, rule) }), isOldEnough(st, for: rule) {
+                    if refusal(of: child, st, siblings: names, for: rule) == nil {
                         hits.append(ArtifactHit(path: child, rule: rule))
                     }
                     continue
@@ -251,6 +255,110 @@ enum CleanupDiscovery {
             }
         }
         return hits
+    }
+
+    /// Why a directory carrying a rule's name is not that rule's output.
+    enum ArtifactRefusal: Equatable {
+        /// No project file beside it explains it.
+        case unexplained
+        /// A dependency tree populated too recently.
+        case warm
+        /// It holds something no build writes.
+        case foreign
+    }
+
+    /// The whole decision about one candidate, in one place: the walk, `explain`
+    /// and the re-check at clean time must never disagree. Nil when it qualifies.
+    static func refusal(of path: String, _ st: stat, siblings: Set<String>,
+                        for rule: ArtifactRule) -> ArtifactRefusal? {
+        guard siblings.contains(where: { matches($0, rule) }) else { return .unexplained }
+        guard isOldEnough(st, for: rule) else { return .warm }
+        guard !["bin", "obj"].contains(rule.directory) || holdsOnlyBuildOutput(path) else { return .foreign }
+        return nil
+    }
+
+    /// Folders MSBuild names after a configuration or a platform. What is inside
+    /// is not looked at: a build copies any content file there, scripts included.
+    private static let configurationFolders: Set<String> = [
+        "debug", "release", "x64", "x86", "arm", "arm64", "anycpu", "any cpu", "publish",
+    ]
+    /// Extensions only a compiler writes: finding one is evidence by itself.
+    private static let compiledExtensions: Set<String> = ["dll", "exe", "pdb", "winmd", "nupkg", "snupkg"]
+    /// Loose files a build leaves beside them.
+    private static let companionExtensions: Set<String> = [
+        "xml", "json", "config", "manifest", "cache", "props", "targets", "refresh", "compiled",
+        "so", "dylib", "lib", "exp", "ilk", "map", "pri", "info",
+    ]
+
+    /// Whether everything at the top of a `bin/` or `obj/` was put there by a
+    /// build. Fails closed: one file no build writes (`deploy.sh`, `.env.local`)
+    /// or one folder nothing explains, and the whole directory is kept — it is
+    /// removed permanently, and there is no half of it to offer.
+    static func holdsOnlyBuildOutput(_ path: String) -> Bool {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: path) else { return false }
+        var compiled = false
+        var companions = false
+        for entry in entries where entry != ".DS_Store" {
+            var st = stat()
+            guard lstat(path + "/" + entry, &st) == 0 else { return false }
+            if (st.st_mode & S_IFMT) == S_IFDIR {
+                guard configurationFolders.contains(entry.lowercased())
+                    || holdsCompiledFile(path + "/" + entry, depth: 3) else { return false }
+                compiled = true
+                continue
+            }
+            let ext = (entry as NSString).pathExtension.lowercased()
+            if compiledExtensions.contains(ext) || isRestoreFile(entry) {
+                compiled = true
+            } else if companionExtensions.contains(ext), !entry.hasPrefix(".") {
+                companions = true
+            } else {
+                return false
+            }
+        }
+        // A lone `settings.json` is somebody's settings, not a build's.
+        return compiled || !companions
+    }
+
+    /// What a NuGet restore writes into `obj/` before anything is compiled:
+    /// `project.assets.json`, `App.csproj.nuget.g.props`…
+    private static func isRestoreFile(_ name: String) -> Bool {
+        name.hasPrefix("project.") || name.contains(".nuget.")
+    }
+
+    /// Bounded search for one compiled file, or nothing at all: a custom
+    /// configuration (`Staging/net8.0/App.dll`), a culture folder, an empty one.
+    private static func holdsCompiledFile(_ path: String, depth: Int) -> Bool {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: path) else { return false }
+        if entries.isEmpty { return true }
+        if entries.contains(where: { compiledExtensions.contains(($0 as NSString).pathExtension.lowercased()) }) {
+            return true
+        }
+        guard depth > 1 else { return false }
+        return entries.contains { entry in
+            var st = stat()
+            let child = path + "/" + entry
+            guard lstat(child, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+            return holdsCompiledFile(child, depth: depth - 1)
+        }
+    }
+
+    /// Ask again, right before removal, what made this path a candidate.
+    static func stillQualifies(_ path: String, as proof: Cleanable.Proof) -> Bool {
+        switch proof {
+        case .catalog:
+            return true
+        case .orphanedWorkspace:
+            return workspaceState(path) == .orphaned
+        case .projectArtifact:
+            var st = stat()
+            guard let rule = artifactRules.first(where: { $0.directory == (path as NSString).lastPathComponent }),
+                  lstat(path, &st) == 0,
+                  let siblings = try? FileManager.default.contentsOfDirectory(
+                    atPath: (path as NSString).deletingLastPathComponent)
+            else { return false }
+            return refusal(of: path, st, siblings: Set(siblings), for: rule) == nil
+        }
     }
 
     /// True when a sibling file name is one of the rule's markers — an exact
@@ -304,7 +412,7 @@ enum CleanupDiscovery {
         for host in workspaceStorageHosts {
             let root = workspaceStorageRoot(home: home, host: host.support)
             guard let entries = try? FileManager.default.contentsOfDirectory(atPath: root) else { continue }
-            let orphans = entries.map { root + "/" + $0 }.filter { isOrphanedWorkspace($0) }
+            let orphans = entries.map { root + "/" + $0 }.filter { workspaceState($0) == .orphaned }
             guard !orphans.isEmpty else { continue }
             out.append(orphanedWorkspaceRow(host: host, orphans: orphans.sorted(), total: entries.count))
         }
@@ -323,25 +431,70 @@ enum CleanupDiscovery {
             icon: "curlybraces.square",
             note: "State for workspaces whose folder no longer exists. Folders still on disk are left alone.",
             paths: orphans, removal: .directory, regenerable: false,
-            ownerBundleID: host.bundleID,
+            ownerBundleID: host.bundleID, proof: .orphanedWorkspace,
             locationLabel: "\(orphans.count) of \(total) workspaces")
     }
 
-    /// True when the directory is a workspace-storage entry whose target is
-    /// gone. Fails closed at every step: an entry without a readable
-    /// `workspace.json`, or one naming something this code cannot resolve, is
-    /// kept rather than offered.
-    static func isOrphanedWorkspace(_ directory: String) -> Bool {
+    enum WorkspaceState: Equatable {
+        case live
+        /// The project is gone from a disk that is there to be asked.
+        case orphaned
+        /// Nothing here can tell: a remote workspace, an unreadable entry, a
+        /// project on a drive that is not connected.
+        case unknown
+    }
+
+    /// Whether a workspace-storage entry still has its workspace. Fails closed
+    /// at every step: an entry without a readable `workspace.json`, or one
+    /// naming something this code cannot resolve, is unknown — kept rather than
+    /// offered.
+    static func workspaceState(_ directory: String) -> WorkspaceState {
         guard let data = FileManager.default.contents(atPath: directory + "/workspace.json"),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return false }
+        else { return .unknown }
         // "folder" for a plain directory, "configPath" for a .code-workspace
         // file. An entry with neither (a remote or virtual workspace) is not
         // something local existence can decide — leave it.
         guard let uri = (json["folder"] as? String) ?? (json["configPath"] as? String),
               let path = localPath(fromFileURI: uri)
-        else { return false }
-        return !FileManager.default.fileExists(atPath: path)
+        else { return .unknown }
+        return workspaceState(ofProjectAt: path)
+    }
+
+    /// "Not found" only means "deleted" when the disk that held the folder is
+    /// there to be asked. An unplugged SSD, a share that is not mounted, a
+    /// folder macOS will not let us see all look exactly like a deletion to a
+    /// plain existence test — and what hangs on the answer is conversation
+    /// history, removed for good.
+    static func workspaceState(ofProjectAt path: String) -> WorkspaceState {
+        func missing() -> Bool { errno == ENOENT || errno == ENOTDIR }
+        var st = stat()
+        if stat(path, &st) == 0 { return .live }
+        guard missing(), !isOnMissingVolume(path) else { return .unknown }
+
+        // Climb to the deepest folder of the path that still exists.
+        var ancestor = (path as NSString).deletingLastPathComponent
+        while lstat(ancestor, &st) != 0 {
+            guard missing(), ancestor != "/", !ancestor.isEmpty else { return .unknown }
+            ancestor = (ancestor as NSString).deletingLastPathComponent
+        }
+        // A link leading nowhere usually leads to a drive that is not there.
+        guard let real = TemporaryFiles.realPath(ancestor), !isOnMissingVolume(real) else { return .unknown }
+        // So does an empty folder: it is what a mount point looks like once
+        // nothing is mounted on it (`~/mnt/nas`).
+        let left = ((try? FileManager.default.contentsOfDirectory(atPath: real)) ?? [])
+            .filter { $0 != ".DS_Store" && $0 != ".localized" }
+        return left.isEmpty ? .unknown : .orphaned
+    }
+
+    /// True for a path under `/Volumes/<name>` when no volume is mounted there —
+    /// the folder is missing, or it is a leftover sitting on the startup disk.
+    static func isOnMissingVolume(_ path: String) -> Bool {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.first == "Volumes", parts.count > 1 else { return false }
+        var volume = stat(), parent = stat()
+        guard stat("/Volumes/" + parts[1], &volume) == 0, stat("/Volumes", &parent) == 0 else { return true }
+        return volume.st_dev == parent.st_dev
     }
 
     /// Local filesystem path behind a `file://` URI, or nil for any other
@@ -382,11 +535,18 @@ enum CleanupDiscovery {
 
         // Build output — or a directory that merely shares its name.
         if let rule = artifactRules.first(where: { $0.directory == name }) {
-            let siblings = (try? FileManager.default.contentsOfDirectory(atPath: parent)) ?? []
-            if siblings.contains(where: { matches($0, rule) }) {
-                var st = stat()
-                let warm = lstat(path, &st) == 0 && !isOldEnough(st, for: rule)
-                if warm {
+            let siblings = Set((try? FileManager.default.contentsOfDirectory(atPath: parent)) ?? [])
+            var st = stat()
+            _ = lstat(path, &st)
+            let refused = refusal(of: path, st, siblings: siblings, for: rule)
+            if refused != .unexplained {
+                if refused == .foreign {
+                    return .protected(
+                        reason: "A project file sits beside this \(name)/, but it holds files no "
+                            + "build writes (scripts, configuration…). Nothing would recreate "
+                            + "those — look inside before touching it.")
+                }
+                if refused == .warm {
                     // The refusal that keeps an assistant from proposing
                     // `rm -rf node_modules` across a working tree.
                     return .protected(
@@ -424,11 +584,19 @@ enum CleanupDiscovery {
             let storage = workspaceStorageRoot(home: home, host: host.support)
             if path == storage { return .protected(reason: workspaceStorageSummary(storage, host: host.name)) }
             guard parent == storage else { continue }
-            if isOrphanedWorkspace(path) {
+            switch workspaceState(path) {
+            case .orphaned:
                 return .cleanable(
                     name: "\(host.name) orphaned workspace state",
                     note: "The folder this state belongs to no longer exists, so nothing can "
                         + "reach it again. Not regenerable — it is state, not a cache.")
+            case .unknown:
+                return .protected(
+                    reason: "State for a workspace that cannot be checked from here: a remote one, "
+                        + "or a folder on a disk that is not connected right now. It may well come "
+                        + "back, and the chat transcripts in here would not.")
+            case .live:
+                break
             }
             return .protected(
                 reason: "State for a workspace that is still on disk. Most of the bytes here are "
@@ -448,10 +616,14 @@ enum CleanupDiscovery {
     static func workspaceStorageSummary(_ storage: String, host: String) -> String {
         let fm = FileManager.default
         let entries = (try? fm.contentsOfDirectory(atPath: storage)) ?? []
-        let orphans = entries.filter { isOrphanedWorkspace(storage + "/" + $0) }.count
-        let live = entries.count - orphans
+        let states = entries.map { workspaceState(storage + "/" + $0) }
+        let orphans = states.filter { $0 == .orphaned }.count
+        let unknown = states.filter { $0 == .unknown }.count
+        let live = entries.count - orphans - unknown
         return "\(host) workspace state: \(entries.count) workspaces, of which \(live) still "
-            + "exist on disk and \(orphans) are orphaned. Do NOT propose emptying this folder: "
+            + "exist on disk and \(orphans) are orphaned"
+            + (unknown == 0 ? "" : " (\(unknown) cannot be checked: remote, or on a disk that is not connected)")
+            + ". Do NOT propose emptying this folder: "
             + "the bulk of it is chat transcripts (chatSessions), which nothing regenerates, and "
             + "only the \(orphans) orphaned folder\(orphans == 1 ? "" : "s") "
             + "\(orphans == 1 ? "is" : "are") unreachable. SpaceMatters offers exactly those."

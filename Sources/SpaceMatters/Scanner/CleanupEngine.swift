@@ -30,6 +30,17 @@ struct Cleanable: Identifiable, Equatable, Sendable {
         case temporary
     }
 
+    /// The fact on disk that put a discovered path forward, asked again right
+    /// before the path is removed (`CleanupDiscovery.stillQualifies`). The list
+    /// can stay open for days: a workspace folder comes back with its external
+    /// drive, a project is reinstalled, a script lands in `bin/`.
+    enum Proof: Equatable, Sendable {
+        /// Hand-written catalog path: nothing to ask again.
+        case catalog
+        case projectArtifact
+        case orphanedWorkspace
+    }
+
     let id: String
     let name: String
     let category: String
@@ -38,9 +49,9 @@ struct Cleanable: Identifiable, Equatable, Sendable {
     let note: String
     var paths: [String]
     var removal: Removal = .children
-    /// False when the bytes do not come back on their own: the Trash, and
-    /// editor state for a workspace that no longer exists. Such a target is
-    /// still offered — it is safe in the sense that nothing breaks — but it is
+    /// False when some of the bytes do not come back on their own: the Trash,
+    /// editor state for a workspace that no longer exists, a Maven repository
+    /// that may hold JARs installed by hand. Such a target is still offered — it is safe in the sense that nothing breaks — but it is
     /// never swept up by select-all, and the confirmation says what it is.
     /// Everything else is a cache that a re-download or a rebuild restores.
     var regenerable = true
@@ -55,10 +66,12 @@ struct Cleanable: Identifiable, Equatable, Sendable {
     /// producer of targets with more paths than a row can show.
     var locationLabel: String?
     var fence: Fence = .home
+    var proof: Proof = .catalog
 
     init(id: String, name: String, category: String, icon: String, note: String,
          paths: [String], removal: Removal = .children, regenerable: Bool = true,
-         ownerBundleID: String? = nil, fence: Fence = .home, locationLabel: String? = nil) {
+         ownerBundleID: String? = nil, fence: Fence = .home, proof: Proof = .catalog,
+         locationLabel: String? = nil) {
         self.id = id
         self.name = name
         self.category = category
@@ -69,6 +82,7 @@ struct Cleanable: Identifiable, Equatable, Sendable {
         self.regenerable = regenerable
         self.ownerBundleID = ownerBundleID
         self.fence = fence
+        self.proof = proof
         self.locationLabel = locationLabel
     }
 
@@ -110,8 +124,8 @@ enum CleanupEngine {
 
     // MARK: Catalog
 
-    /// Everything here is regenerable: emptying only costs a re-download or a
-    /// rebuild. Entries whose paths don't exist are filtered out by `detect`.
+    /// Everything here is regenerable unless it says otherwise: emptying only
+    /// costs a re-download or a rebuild. Entries whose paths don't exist are filtered out by `detect`.
     static func catalog(home: String = NSHomeDirectory()) -> [Cleanable] {
         [
             Cleanable(
@@ -244,10 +258,13 @@ enum CleanupEngine {
                 id: "gradle", name: "Gradle caches", category: "JVM", icon: "gearshape.2.fill",
                 note: "Dependency and build caches, re-downloaded on next build.",
                 paths: [home + "/.gradle/caches"]),
+            // The one package cache that is also somebody's only copy: a vendor
+            // JAR put there with `install:install-file`, or a sibling project's
+            // `mvn install`, exists on no registry. Never swept by select-all.
             Cleanable(
                 id: "maven", name: "Maven repository", category: "JVM", icon: "gearshape.2",
                 note: "Re-downloaded on next build — except JARs installed by hand (install:install-file).",
-                paths: [home + "/.m2/repository"]),
+                paths: [home + "/.m2/repository"], regenerable: false),
             Cleanable(
                 id: "cargo", name: "Cargo registry", category: "Rust & Go", icon: "wrench.and.screwdriver.fill",
                 note: "Crate downloads and sources, re-fetched on next build.",
@@ -299,7 +316,7 @@ enum CleanupEngine {
                 paths: [xdgCache(home) + "/opencode"]),
             Cleanable(
                 id: "homebrew", name: "Homebrew downloads", category: "Homebrew", icon: "mug.fill",
-                note: "Bottle, cask and API downloads, re-fetched on demand.",
+                note: "Downloads, re-fetched on demand. `brew cleanup` also drops outdated versions of installed formulae.",
                 paths: [home + "/Library/Caches/Homebrew"]),
         ]
     }
@@ -441,6 +458,12 @@ enum CleanupEngine {
                 result.refused += 1
                 continue
             }
+            // Same answer as a temporary entry that came back to life: left
+            // alone, and counted as not removed.
+            guard CleanupDiscovery.stillQualifies(root, as: item.proof) else {
+                result.failed += 1
+                continue
+            }
             if item.removal == .directory {
                 // The fence has already established that `root` is a real
                 // directory inside the home, reached without crossing a
@@ -572,7 +595,27 @@ enum CleanupEngine {
         if item.id == "uv", uvSymlinkMode(home: home) {
             return "uv link-mode is \"symlink\" — cleaning would break your virtualenvs"
         }
+        if item.id == "pnpm", pnpmLinksIntoStore(item.paths),
+           NativeCleaner.available(for: item.id, home: home) == nil {
+            return "projects link into this store (global virtual store) — only `pnpm store prune` can empty it"
+        }
         return nil
+    }
+
+    /// pnpm's global virtual store (`enableGlobalVirtualStore`) is uv's symlink
+    /// mode by another name: `node_modules` entries are links into
+    /// `<store>/v<N>/links`, so removing the files breaks every project that
+    /// uses it. `pnpm store prune` keeps what is still referenced; file removal
+    /// cannot. Read off the store itself — the setting has too many homes (rc
+    /// files, workspace files, the environment) to be asked for reliably.
+    static func pnpmLinksIntoStore(_ stores: [String]) -> Bool {
+        let fm = FileManager.default
+        return stores.contains { store in
+            let versions = (try? fm.contentsOfDirectory(atPath: store)) ?? []
+            return versions.contains { version in
+                !((try? fm.contentsOfDirectory(atPath: "\(store)/\(version)/links")) ?? []).isEmpty
+            }
+        }
     }
 
     /// True while the app owning a target is running — the target must not be

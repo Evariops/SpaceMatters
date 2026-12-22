@@ -1,13 +1,18 @@
 import Foundation
 
-/// One JSON line per cleaned target, appended to
-/// `~/Library/Logs/SpaceMatters/cleanup.jsonl` — the forensic trail behind any
-/// field report: what did the app touch, when, with which engine, what was
-/// running at the time, and how did it end. Best-effort by design: journaling
-/// must never fail or slow a clean.
+/// Two JSON lines per removal — one before the disk is touched, one after —
+/// appended to `~/Library/Logs/SpaceMatters/cleanup.jsonl`: the forensic trail
+/// behind any field report. What did the app touch, when, with which engine,
+/// what was running at the time, and how did it end. Best-effort by design:
+/// journaling must never fail or slow a clean.
 enum CleanupJournal {
+    /// A `started` line with no `finished` one after it is the trace of a
+    /// removal that never came back: a crash, a kill, a power cut.
+    enum Phase: String, Codable { case started, finished }
+
     struct Entry: Codable, Equatable {
         var timestamp: Date = .init()
+        var phase: Phase = .finished
         let targetID: String
         /// "file" for the built-in engine, the native label otherwise.
         var engine: String
@@ -44,7 +49,19 @@ enum CleanupJournal {
             self.pathCount = paths.count
             self.bytesBefore = bytesBefore
         }
+
+        /// The line written before the disk is touched.
+        var started: Entry {
+            var copy = self
+            copy.phase = .started
+            return copy
+        }
     }
+
+    /// Past this size the file is set aside as `cleanup.1.jsonl` (replacing the
+    /// previous one) and a fresh one is started: a trail nobody prunes must not
+    /// itself become something to clean.
+    static let maxFileBytes: Int64 = 5 * 1024 * 1024
 
     static func append(_ entry: Entry, directory: URL = defaultDirectory) {
         let fm = FileManager.default
@@ -54,13 +71,23 @@ enum CleanupJournal {
         guard var line = try? encoder.encode(entry) else { return }
         line.append(0x0A)
         let file = directory.appendingPathComponent("cleanup.jsonl")
-        if let handle = try? FileHandle(forWritingTo: file) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: line)
-        } else {
-            try? line.write(to: file)
+        rotate(file, in: directory)
+        // O_APPEND, in one `write`: the window, a terminal session and an MCP
+        // server can all be journaling at once, and "seek to the end, then
+        // write" lets one of them overwrite the line of another.
+        let fd = open(file.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        line.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            _ = write(fd, base, raw.count)
         }
+    }
+
+    private static func rotate(_ file: URL, in directory: URL) {
+        var st = stat()
+        guard lstat(file.path, &st) == 0, Int64(st.st_size) > maxFileBytes else { return }
+        _ = rename(file.path, directory.appendingPathComponent("cleanup.1.jsonl").path)
     }
 
     static var defaultDirectory: URL {

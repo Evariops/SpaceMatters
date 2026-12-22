@@ -61,6 +61,18 @@ struct NativeCleaner: Sendable, Equatable {
                              label: spec.label)
     }
 
+    /// The inherited PATH, then the prefixes the candidates above come from.
+    /// Appended, not prepended: from a terminal the user's own choice wins.
+    static func searchPath(home: String,
+                           inherited: String? = ProcessInfo.processInfo.environment["PATH"]) -> String {
+        var seen: Set<String> = []
+        return ((inherited ?? "").split(separator: ":").map(String.init)
+            + ["/opt/homebrew/bin", "/usr/local/bin", home + "/Library/pnpm",
+               "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+            .filter { seen.insert($0).inserted }
+            .joined(separator: ":")
+    }
+
     private struct Spec {
         let candidates: [String]
         let arguments: [String]
@@ -85,7 +97,10 @@ struct NativeCleaner: Sendable, Equatable {
                 candidates: [home + "/Library/pnpm/pnpm",
                              "/opt/homebrew/bin/pnpm", "/usr/local/bin/pnpm"],
                 arguments: ["store", "prune"],
-                environment: [:], timeout: 600, label: "pnpm store prune"),
+                // Installed by npm or Homebrew, pnpm is a script that starts
+                // with `env node`, and a GUI app's PATH has no Node in it.
+                environment: ["PATH": searchPath(home: home)],
+                timeout: 600, label: "pnpm store prune"),
             "nuget": Spec(
                 candidates: ["/usr/local/share/dotnet/dotnet",
                              "/opt/homebrew/bin/dotnet", "/usr/local/bin/dotnet"],
