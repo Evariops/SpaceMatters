@@ -105,10 +105,10 @@ import Testing
                 coordinator.table = table
                 coordinator.update(rows: rows)
                 let start = 22 * step, end = 34 * step   // the design's 22…34, enlarged
-                #expect(coordinator.handleChevronClick(row: index, pointX: start + 1), "at \(step)")
-                #expect(coordinator.handleChevronClick(row: index, pointX: end - 1), "at \(step)")
-                #expect(!coordinator.handleChevronClick(row: index, pointX: start - 1), "at \(step)")
-                #expect(!coordinator.handleChevronClick(row: index, pointX: end + 1), "at \(step)")
+                let hits = [start - 1, start + 1, end - 1, end + 1].map {
+                    coordinator.handleChevronClick(row: index, pointX: $0)
+                }
+                #expect(hits == [false, true, true, false], "at \(step)")
             }
         }
     }
