@@ -296,6 +296,7 @@ final class SunburstNSView: NSView, CALayerDelegate {
         self.controller = controller
 
         let themeChanged = isDark != theme.isDark
+        if self.theme.scale != theme.scale { overlayLayer.setNeedsDisplay() }   // the hole's text
         self.theme = theme
         self.isDark = theme.isDark
         if themeChanged { rebuildThemeColors() }
@@ -1002,9 +1003,17 @@ final class SunburstNSView: NSView, CALayerDelegate {
     private func drawCenterLabel(in ctx: CGContext, center: CGPoint, radius: CGFloat,
                                  title: String, bytes: Int64) {
         let maxWidth = radius * 1.6
-        let sizeFont = NSFont.systemFont(ofSize: min(28, max(11, radius * 0.26)), weight: .semibold)
-        let nameFont = NSFont.systemFont(ofSize: min(13, max(9, radius * 0.13)), weight: .medium)
-        let sizeLine = truncatedLine(Format.bytes(bytes),
+        let sizeText = Format.bytes(bytes)
+        // The hole does not grow with the interface, and a figure cut in the
+        // middle is wrong rather than short: it grows only as far as it fits.
+        let designSize = min(28, max(11, radius * 0.26))
+        let scaledWidth = (sizeText as NSString).size(withAttributes: [
+            .font: NSFont.systemFont(ofSize: theme.scaled(designSize), weight: .semibold)]).width
+        let fit = min(1, maxWidth / max(scaledWidth, 1))
+        let sizeFont = NSFont.systemFont(ofSize: max(min(designSize, theme.scaled(designSize)),
+                                                     theme.scaled(designSize) * fit), weight: .semibold)
+        let nameFont = NSFont.systemFont(ofSize: theme.scaled(min(13, max(9, radius * 0.13))), weight: .medium)
+        let sizeLine = truncatedLine(sizeText,
                                      font: sizeFont, color: textPrimaryCG, width: maxWidth)
         let nameLine = truncatedLine(title, font: nameFont, color: textSecondaryCG, width: maxWidth)
         let sizeBounds = CTLineGetBoundsWithOptions(sizeLine, .useOpticalBounds)

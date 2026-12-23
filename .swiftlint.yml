@@ -37,3 +37,11 @@ disabled_rules:
   # desired behavior when parsing external tool output (vs lossy decoding).
   - optional_data_string_conversion
   - non_optional_string_data_conversion
+
+custom_rules:
+  unscaled_font:
+    name: "Text that ignores the interface size"
+    message: "Take the size from theme.font(_:_:), or ⌘+ will not reach this text."
+    included: "Sources/SpaceMatters/Views/.*\\.swift"
+    regex: '\.system\(size:'
+    severity: warning

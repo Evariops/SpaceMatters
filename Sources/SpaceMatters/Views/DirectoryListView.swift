@@ -95,6 +95,16 @@ struct OutlineRowView: View {
     let controller: ScanController
     let theme: Theme
 
+    // The table hit-tests the chevron and sizes its rows itself, from these.
+    /// The name's line, the 3 pt above and below it, and one between rows. Asked
+    /// from the font: line heights do not grow in proportion, and a taller row
+    /// would leave the selection short of filling it.
+    static func rowHeight(_ theme: Theme) -> CGFloat {
+        NSLayoutManager().defaultLineHeight(for: .systemFont(ofSize: theme.scaled(12))).rounded(.up) + 7
+    }
+    static func chevronWidth(_ theme: Theme) -> CGFloat { theme.scaled(12) }
+    static func indent(depth: Int, theme: Theme) -> CGFloat { theme.scaled(CGFloat(depth) * 14 + 8) }
+
     private var isDirectory: Bool {
         if case .directory = row.kind { return true }
         return false
@@ -141,10 +151,10 @@ struct OutlineRowView: View {
                     Image(systemName: "chevron.right")
                         .rotationEffect(.degrees(row.isExpanded ? 90 : 0))
                         .foregroundStyle(theme.textSecondary)
-                        .font(.system(size: 9, weight: .bold))
-                        .frame(width: 12)
+                        .font(theme.font(9, .bold))
+                        .frame(width: Self.chevronWidth(theme))
                 } else {
-                    Color.clear.frame(width: 12)
+                    Color.clear.frame(width: Self.chevronWidth(theme))
                 }
             }
 
@@ -154,11 +164,11 @@ struct OutlineRowView: View {
             Image(systemName: isDirectory ? "folder.fill" : "doc.fill")
                 .foregroundStyle(verdict.map { theme.verdictColor($0.verdict) }
                                  ?? (isDirectory ? theme.accent : theme.color(forHashable: colorKey)))
-                .font(.system(size: 11))
-                .frame(width: 14)
+                .font(theme.font(11))
+                .frame(width: theme.scaled(14))
 
             Text(displayName)
-                .font(.system(size: 12))
+                .font(theme.font(12))
                 .foregroundStyle(isDirectory ? theme.textPrimary : theme.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -166,14 +176,14 @@ struct OutlineRowView: View {
             // The same verdict as a shape, for whoever the tint says nothing to.
             if let verdict {
                 Image(systemName: verdict.verdict.symbol)
-                    .font(.system(size: 9))
+                    .font(theme.font(9))
                     .foregroundStyle(theme.verdictColor(verdict.verdict))
             }
 
             if isDirty {
                 Circle()
                     .fill(theme.accent)
-                    .frame(width: 5, height: 5)
+                    .frame(width: theme.scaled(5), height: theme.scaled(5))
                     .help("Changed on disk — Refresh to re-scan")
             }
 
@@ -181,7 +191,7 @@ struct OutlineRowView: View {
 
             if let d = divergence {
                 Image(systemName: "circle.dashed")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(theme.font(9, .semibold))
                     .foregroundStyle(theme.textSecondary)
                     .help(d.summary)
                     .accessibilityLabel("Apparent size \(Format.bytes(d.apparent)), \(d.label)")
@@ -195,18 +205,18 @@ struct OutlineRowView: View {
                         .frame(width: max(0, geo.size.width * fraction))
                 }
             }
-            .frame(width: 70, height: 5)
+            .frame(width: theme.scaled(70), height: theme.scaled(5))
 
             Text(Format.bytes(size))
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .font(theme.font(11, .medium).monospacedDigit())
                 .foregroundStyle(theme.textSecondary)
-                .frame(width: 66, alignment: .trailing)
+                .frame(width: theme.scaled(66), alignment: .trailing)
                 .help(divergence?.summary ?? "")
         }
         // The verdict's reason, where the colour alone would be an assertion
         // without an argument.
         .help(verdict.map { "\($0.verdict.label) — \($0.reason)" } ?? "")
-        .padding(.leading, CGFloat(row.depth) * 14 + 8)
+        .padding(.leading, Self.indent(depth: row.depth, theme: theme))
         .padding(.trailing, 10)
         .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)

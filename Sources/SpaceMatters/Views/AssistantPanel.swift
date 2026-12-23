@@ -63,7 +63,7 @@ private struct AssistantPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Ask about this scan")
-                .font(.system(size: 13, weight: .semibold))
+                .font(theme.font(13, .semibold))
                 .foregroundStyle(theme.textPrimary)
 
             briefingRow
@@ -72,13 +72,14 @@ private struct AssistantPanel: View {
 
             if let message {
                 Text(message)
-                    .font(.system(size: 11))
+                    .font(theme.font(11))
                     .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .font(theme.font(13)).controlSize(theme.controlSize)
         .padding(14)
-        .frame(width: 380)
+        .frame(width: theme.scaled(380))
         // The toolbar wraps its whole row in `.lineLimit(1)` to stay one line
         // high (#12); a popover is a child of that view, so it inherits the
         // clamp and every explanation here truncates to "…". Undo it locally.
@@ -100,7 +101,7 @@ private struct AssistantPanel: View {
             }
             .disabled(!app.canCopyBriefing)
             Text("A few thousand tokens describing what you're looking at. Paste it into any assistant. (⌘⇧C)")
-                .font(.system(size: 11))
+                .font(theme.font(11))
                 .foregroundStyle(theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -115,14 +116,14 @@ private struct AssistantPanel: View {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
                 Text("Checking Claude Code…")
-                    .font(.system(size: 11))
+                    .font(theme.font(11))
                     .foregroundStyle(theme.textSecondary)
             }
 
         case .ready(let skillOutdated):
             VStack(alignment: .leading, spacing: 6) {
                 Label("Claude Code is connected", systemImage: "checkmark.circle.fill")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(theme.font(12, .medium))
                     .foregroundStyle(theme.textPrimary)
 
                 // Connected but reading an older copy of the guidance. Worth
@@ -136,7 +137,7 @@ private struct AssistantPanel: View {
                          + "reading SpaceMatters' guidance."
                          : "The installed skill differs from the one in this version of SpaceMatters — "
                          + "a session will be reading guidance this build has already corrected.")
-                        .font(.system(size: 11))
+                        .font(theme.font(11))
                         .foregroundStyle(theme.warning)
                         .fixedSize(horizontal: false, vertical: true)
                     if let plan { writtenPaths(plan, registers: false) }
@@ -163,12 +164,12 @@ private struct AssistantPanel: View {
                 // markdown out of a string *literal*, so a built-up String would
                 // render the asterisks and backticks verbatim.
                 Text("1. Open a **new** terminal session — run `claude`\n2. Paste the prompt below\n\nAlready in a session? It won't see the server yet: run `/mcp` there and reconnect **spacematters**.")
-                    .font(.system(size: 11))
+                    .font(theme.font(11))
                     .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Text(Self.starterPrompt)
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(theme.font(11, design: .monospaced))
                     .foregroundStyle(theme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(7)
@@ -188,11 +189,11 @@ private struct AssistantPanel: View {
         case .notSetUp(let cliFound):
             VStack(alignment: .leading, spacing: 6) {
                 Text("Connect Claude Code")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(theme.font(12, .medium))
                     .foregroundStyle(theme.textPrimary)
                 Text("Lets a session query this scan through a read-only server that has no way "
                      + "to delete anything, and installs a skill teaching it how to read one.")
-                    .font(.system(size: 11))
+                    .font(theme.font(11))
                     .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -225,7 +226,7 @@ private struct AssistantPanel: View {
             }
             if registers { Text("runs  \(plan.registerCommand)") }
         }
-        .font(.system(size: 10, design: .monospaced))
+        .font(theme.font(10, design: .monospaced))
         .foregroundStyle(theme.textSecondary)
         .lineLimit(3)
         .truncationMode(.middle)

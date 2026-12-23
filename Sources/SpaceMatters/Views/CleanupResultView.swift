@@ -24,9 +24,9 @@ struct CleanupResultView: View {
             if controller.rows.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 32)).foregroundStyle(theme.textSecondary)
+                        .font(theme.font(32)).foregroundStyle(theme.textSecondary)
                     Text("Nothing to clean — no known caches found.")
-                        .font(.system(size: 12)).foregroundStyle(theme.textSecondary)
+                        .font(theme.font(12)).foregroundStyle(theme.textSecondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -88,9 +88,9 @@ struct CleanupResultView: View {
             .buttonStyle(.plain).foregroundStyle(theme.textPrimary)
             .disabled(controller.state == .cleaning)
 
-            Divider().frame(height: 22).overlay(theme.separator)
+            Divider().frame(height: theme.scaled(22)).overlay(theme.separator)
             Text("Low-Hanging Fruits")
-                .font(.system(size: 13, weight: .semibold))
+                .font(theme.font(13, .semibold))
                 .foregroundStyle(theme.textPrimary)
 
             Spacer()
@@ -101,6 +101,7 @@ struct CleanupResultView: View {
             .buttonStyle(.plain).foregroundStyle(theme.textSecondary)
             .accessibilityLabel(isDark ? "Switch to light theme" : "Switch to dark theme")
         }
+        .font(theme.font(13)).controlSize(theme.controlSize)
         .padding(.horizontal, 14).padding(.vertical, 9)
         .background(theme.panelBackground)
     }
@@ -143,14 +144,14 @@ struct CleanupResultView: View {
     private func summaryCard(_ title: String, value: String, subtitle: String, accent: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title.uppercased())
-                .font(.system(size: 9, weight: .bold)).foregroundStyle(theme.textSecondary)
+                .font(theme.font(9, .bold)).foregroundStyle(theme.textSecondary)
             Text(value)
-                .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                .font(theme.font(15, .semibold).monospacedDigit())
                 .foregroundStyle(accent ? theme.accent : theme.textPrimary)
             Text(subtitle)
-                .font(.system(size: 9)).foregroundStyle(theme.textSecondary)
+                .font(theme.font(9)).foregroundStyle(theme.textSecondary)
         }
-        .frame(width: 170, alignment: .leading)
+        .frame(width: theme.scaled(170), alignment: .leading)
         .padding(.horizontal, 10).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 8).fill(theme.windowBackground))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.separator))
@@ -172,7 +173,7 @@ struct CleanupResultView: View {
                 ForEach(controller.categories, id: \.self) { category in
                     Divider().overlay(theme.separator)
                     Text(category)
-                        .font(.system(size: 9, weight: .bold))
+                        .font(theme.font(9, .bold))
                         .foregroundStyle(theme.textSecondary)
                         .textCase(.uppercase)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -181,7 +182,7 @@ struct CleanupResultView: View {
                     let rows = controller.rows(in: category)
                     ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
                         if idx > 0 {
-                            Divider().overlay(theme.separator.opacity(0.5)).padding(.leading, 36)
+                            Divider().overlay(theme.separator.opacity(0.5)).padding(.leading, theme.scaled(36))
                         }
                         CleanupRowView(row: row, theme: theme,
                                        heaviest: heaviest, total: controller.totalFound,
@@ -208,13 +209,13 @@ struct CleanupResultView: View {
             }
             .accessibilityLabel("Select all")
             Text("Select all")
-                .font(.system(size: 11, weight: .semibold))
+                .font(theme.font(11, .semibold))
                 .foregroundStyle(theme.textPrimary)
             Spacer()
             Text(Format.bytes(controller.totalSelected))
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .font(theme.font(11, .medium).monospacedDigit())
                 .foregroundStyle(controller.totalSelected > 0 ? theme.textPrimary : theme.textSecondary)
-                .frame(width: 80, alignment: .trailing)
+                .frame(width: theme.scaled(80), alignment: .trailing)
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
         .contentShape(Rectangle())
@@ -236,7 +237,7 @@ struct CleanupResultView: View {
             if controller.state == .cleaning {
                 ProgressView().controlSize(.small)
                 Text("Cleaning…")
-                    .font(.system(size: 12)).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(12)).foregroundStyle(theme.textSecondary)
             } else {
                 // Not all of it is a cache any more: build output and orphaned
                 // editor state are offered too, and the footer must not promise
@@ -246,7 +247,7 @@ struct CleanupResultView: View {
                        + "re-downloaded or rebuilt when needed."
                      : "Safe to remove — though the rows marked “not only a cache” hold data "
                        + "that will not come back. Select those one by one.")
-                    .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(11)).foregroundStyle(theme.textSecondary)
             }
             Spacer()
             Button {
@@ -257,7 +258,7 @@ struct CleanupResultView: View {
                 Text(controller.totalSelected > 0
                      ? "Clean \(Format.bytes(controller.totalSelected))"
                      : "Clean")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(theme.font(12, .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 6)
                     .background(Capsule().fill(controller.selectedRows.isEmpty
@@ -284,7 +285,7 @@ private struct CheckSquare: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 13, weight: .medium))
+                .font(theme.font(13, .medium))
                 .foregroundStyle(state == .off ? theme.textSecondary : theme.accent)
                 .opacity(disabled ? 0.4 : 1)
         }
@@ -319,18 +320,18 @@ private struct CleanupRowView: View {
                         disabled: disabled || !row.size.isSelectable, action: toggle)
 
             Image(systemName: row.item.icon)
-                .font(.system(size: 12))
+                .font(theme.font(12))
                 .foregroundStyle(theme.accent)
-                .frame(width: 18)
+                .frame(width: theme.scaled(18))
 
             Text(row.item.name)
-                .font(.system(size: 12, weight: .semibold))
+                .font(theme.font(12, .semibold))
                 .foregroundStyle(theme.textPrimary)
                 .lineLimit(1)
                 .layoutPriority(2)
 
             Text(row.item.note)
-                .font(.system(size: 10))
+                .font(theme.font(10))
                 .foregroundStyle(theme.textSecondary)
                 .lineLimit(1)
                 .layoutPriority(1)
@@ -340,7 +341,7 @@ private struct CleanupRowView: View {
             // row, so the badge explains an absence the user would otherwise have to notice.
             if !row.item.regenerable {
                 Text("not only a cache")
-                    .font(.system(size: 9, weight: .medium))
+                    .font(theme.font(9, .medium))
                     .foregroundStyle(theme.warning)
                     .padding(.horizontal, 5).padding(.vertical, 1)
                     .background(Capsule().fill(theme.badgeFill(theme.warning)))
@@ -351,7 +352,7 @@ private struct CleanupRowView: View {
 
             if let native = row.nativeLabel {
                 Text("via \(native)")
-                    .font(.system(size: 9, weight: .medium))
+                    .font(theme.font(9, .medium))
                     .foregroundStyle(theme.accent)
                     .padding(.horizontal, 5).padding(.vertical, 1)
                     .background(Capsule().fill(theme.badgeFill(theme.accent)))
@@ -364,10 +365,10 @@ private struct CleanupRowView: View {
             // a truncated smear, so they summarise instead. The full list is
             // still in the tooltip and in the journal.
             Text(row.item.locationLabel ?? row.item.paths.map(abbreviate).joined(separator: " · "))
-                .font(.system(size: 10))
+                .font(theme.font(10))
                 .foregroundStyle(theme.textSecondary)
                 .lineLimit(1).truncationMode(.middle)
-                .frame(maxWidth: 260, alignment: .trailing)
+                .frame(maxWidth: theme.scaled(260), alignment: .trailing)
                 // A summary label is short and says nothing once cut ("3…IR"):
                 // it keeps its width and the note gives way instead. A path
                 // still truncates in the middle, where it loses least.
@@ -378,7 +379,7 @@ private struct CleanupRowView: View {
             weightBar
 
             sizeLabel
-                .frame(width: 80, alignment: .trailing)
+                .frame(width: theme.scaled(80), alignment: .trailing)
         }
         .padding(.horizontal, 10).padding(.vertical, 5)
         // Still searching, or nothing there: present, but not something to act on.
@@ -408,7 +409,7 @@ private struct CleanupRowView: View {
                 }
             }
         }
-        .frame(width: 110, height: 5)
+        .frame(width: theme.scaled(110), height: theme.scaled(5))
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
         .help(share.map { "\(Format.bytes(bytes)) — \($0) of everything found" } ?? "")
         .accessibilityHidden(true)
@@ -429,30 +430,35 @@ private struct CleanupRowView: View {
             HStack(spacing: 4) {
                 ProgressView().controlSize(.mini)
                 Text("Searching")
-                    .font(.system(size: 10))
+                    .font(theme.font(10))
                     .foregroundStyle(theme.textSecondary)
             }
         case .pending:
             ProgressView().controlSize(.mini)
         case .sized(0):
             Text("Empty")
-                .font(.system(size: 10))
+                .font(theme.font(10))
                 .foregroundStyle(theme.textSecondary)
         case .sized(let bytes):
             Text(Format.bytes(bytes))
-                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .font(theme.font(12, .medium).monospacedDigit())
                 .foregroundStyle(theme.textPrimary)
         case .denied:
             Button(action: FullDiskAccess.openSettings) {
-                Label("Needs access", systemImage: "lock.fill")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(theme.warning)
+                // Not a Label: its wider gap runs the lock into the weight bar.
+                HStack(spacing: 4) {
+                    Image(systemName: "lock.fill")
+                    Text("Needs access")
+                }
+                .font(theme.font(10, .medium))
+                .foregroundStyle(theme.warning)
+                .fixedSize()
             }
             .buttonStyle(.plain)
             .help("Grant Full Disk Access to measure and clean this location")
         case .blocked(let reason):
             Label("Protected", systemImage: "exclamationmark.shield.fill")
-                .font(.system(size: 10, weight: .medium))
+                .font(theme.font(10, .medium))
                 .foregroundStyle(theme.warning)
                 .help(reason)
         }

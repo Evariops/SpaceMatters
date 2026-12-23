@@ -47,12 +47,12 @@ private struct ReconciliationPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Storage reconciliation")
-                .font(.system(size: 13, weight: .semibold))
+                .font(theme.font(13, .semibold))
                 .foregroundStyle(theme.textPrimary)
 
             if let r = recon {
                 Text("The volume reports **\(Format.bytes(r.volumeUsed))** used. Here's where it goes:")
-                    .font(.system(size: 11))
+                    .font(theme.font(11))
                     .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -75,24 +75,24 @@ private struct ReconciliationPanel: View {
             } else if loading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Measuring Trash and snapshots…").font(.system(size: 11)).foregroundStyle(theme.textSecondary)
+                    Text("Measuring Trash and snapshots…").font(theme.font(11)).foregroundStyle(theme.textSecondary)
                 }
             } else {
                 Text("Reconciliation is only available for whole-volume scans.")
-                    .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(11)).foregroundStyle(theme.textSecondary)
             }
         }
         .padding(16)
-        .frame(width: 320)
+        .frame(width: theme.scaled(320))
     }
 
     private func row(_ label: String, _ value: Int64, of total: Int64, color: Color) -> some View {
         let fraction = total > 0 ? min(1, Double(value) / Double(total)) : 0
         return HStack(spacing: 8) {
             Text(label)
-                .font(.system(size: 11))
+                .font(theme.font(11))
                 .foregroundStyle(theme.textPrimary)
-                .frame(width: 130, alignment: .leading)
+                .frame(width: theme.scaled(130), alignment: .leading)
                 .lineLimit(1)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
@@ -100,17 +100,17 @@ private struct ReconciliationPanel: View {
                     Capsule().fill(color).frame(width: max(0, geo.size.width * fraction))
                 }
             }
-            .frame(height: 5)
+            .frame(height: theme.scaled(5))
             Text(Format.bytes(value))
-                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                .font(theme.font(10, .medium).monospacedDigit())
                 .foregroundStyle(theme.textSecondary)
-                .frame(width: 62, alignment: .trailing)
+                .frame(width: theme.scaled(62), alignment: .trailing)
         }
     }
 
     private func note(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 10))
+            .font(theme.font(10))
             .foregroundStyle(theme.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 2)

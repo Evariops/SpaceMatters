@@ -4,6 +4,20 @@ import SwiftUI
 /// rather than inherited from system materials.
 struct Theme {
     var isDark: Bool
+    /// The interface size the user picked (`InterfaceScale`), 1 being the design's.
+    var scale: CGFloat = 1
+
+    /// Every text and symbol in the window takes its size from here, so that
+    /// ⌘+ reaches all of them.
+    func font(_ size: CGFloat, _ weight: Font.Weight = .regular, design: Font.Design = .default) -> Font {
+        .system(size: scaled(size), weight: weight, design: design)
+    }
+    /// A length that has to follow the text: a column holding figures, an icon's
+    /// box, a card. Gaps and margins stay as they are and leave the text the room.
+    func scaled(_ points: CGFloat) -> CGFloat { points * scale }
+    /// AppKit draws its own text in segmented pickers and push buttons, in fixed
+    /// sizes only: the nearest one.
+    var controlSize: ControlSize { scale >= 1.25 ? .large : scale < 0.9 ? .small : .regular }
 
     private var palette: ThemePalette { ThemePalette(isDark: isDark) }
 
