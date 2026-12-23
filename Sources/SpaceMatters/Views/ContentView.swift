@@ -6,7 +6,15 @@ struct ContentView: View {
     @AppStorage("isDark") private var isDark = true
     @AppStorage("fdaBannerDismissed") private var fdaDismissed = false
 
-    private var theme: Theme { Theme(isDark: isDark) }
+    @AppStorage(InterfaceScale.defaultsKey) private var storedScale = InterfaceScale.actualSize
+
+    private var theme: Theme { Theme(isDark: isDark, scale: InterfaceScale.step(for: storedScale)) }
+
+    /// What the analysis toolbar needs. It grows with the text, but never past
+    /// the screen: a window that cannot be seen whole is worse than a tight one.
+    private var minimumWidth: CGFloat {
+        min(theme.scaled(900), max(900, NSScreen.main?.visibleFrame.width ?? .infinity))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,7 +41,9 @@ struct ContentView: View {
         .environment(\.theme, theme)
         .preferredColorScheme(isDark ? .dark : .light)
         .background(theme.windowBackground)
-        .frame(minWidth: 900, minHeight: 560)
+        .background(InterfaceScaleKeyAlias())
+        .background(WindowKeptOnScreen(scale: theme.scale))
+        .frame(minWidth: minimumWidth, minHeight: 560)
         .navigationTitle(windowTitle)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             app.filesystem.refreshFullDiskAccess()
@@ -76,14 +86,14 @@ private struct FilesystemResultView: View {
             HSplitView {
                 VSplitView {
                     DirectoryListView(controller: controller)
-                        .frame(minHeight: 160)
+                        .frame(minHeight: theme.scaled(160))
                     TypeBreakdownView(controller: controller)
-                        .frame(minHeight: 120)
+                        .frame(minHeight: theme.scaled(120))
                 }
-                .frame(minWidth: 280, idealWidth: 360, maxWidth: 560)
+                .frame(minWidth: theme.scaled(280), idealWidth: theme.scaled(360), maxWidth: theme.scaled(560))
 
                 TreemapPane(controller: controller)
-                    .frame(minWidth: 360)
+                    .frame(minWidth: theme.scaled(360))
             }
         }
     }
@@ -99,10 +109,10 @@ private struct ErrorBanner: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 14))
+                .font(theme.font(14))
                 .foregroundStyle(theme.warning)
             Text(message)
-                .font(.system(size: 11))
+                .font(theme.font(11))
                 .foregroundStyle(theme.textPrimary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
@@ -152,10 +162,10 @@ private struct DiskChangedBanner: View {
         let rootGone = controller.watchRootChanged
         HStack(spacing: 10) {
             Image(systemName: rootGone ? "exclamationmark.triangle" : "arrow.triangle.2.circlepath")
-                .font(.system(size: 13))
+                .font(theme.font(13))
                 .foregroundStyle(theme.accent)
             Text(message)
-                .font(.system(size: 11))
+                .font(theme.font(11))
                 .foregroundStyle(theme.textPrimary)
             Spacer(minLength: 8)
             Button {
@@ -186,14 +196,14 @@ private struct FDABanner: View {
     var body: some View {
         HStack(spacing: 11) {
             Image(systemName: "lock.shield.fill")
-                .font(.system(size: 16))
+                .font(theme.font(16))
                 .foregroundStyle(theme.accent)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Grant Full Disk Access once")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(theme.font(12, .semibold))
                     .foregroundStyle(theme.textPrimary)
                 Text("Scan Photos, Mail, Music and other protected folders without repeated permission prompts. After enabling it in Settings, choose Relaunch.")
-                    .font(.system(size: 11))
+                    .font(theme.font(11))
                     .foregroundStyle(theme.textSecondary)
             }
             Spacer(minLength: 12)
@@ -202,12 +212,12 @@ private struct FDABanner: View {
                 .help("Opens Privacy & Security › Full Disk Access. Tick SpaceMatters there.")
             Button("Relaunch", action: FullDiskAccess.relaunch)
                 .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .medium))
+                .font(theme.font(12, .medium))
                 .foregroundStyle(theme.textSecondary)
                 .help("A permission granted while the app runs only applies to the next launch.")
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(theme.font(11, .bold))
             }
             .buttonStyle(.plain)
             .foregroundStyle(theme.textSecondary)
@@ -234,6 +244,7 @@ private struct TreemapPane: View {
             HStack(spacing: 10) {
                 Breadcrumb(controller: controller)
                 MapModePicker(mode: $mapMode)
+                    .controlSize(theme.controlSize)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
@@ -289,7 +300,7 @@ private struct Breadcrumb: View {
         let path = controller.zoomPath
         HStack(spacing: 4) {
             Button(action: controller.zoomOut) {
-                Image(systemName: "arrow.up.left").font(.system(size: 11, weight: .semibold))
+                Image(systemName: "arrow.up.left").font(theme.font(11, .semibold))
             }
             .buttonStyle(.plain)
             .foregroundStyle(controller.canZoomOut ? theme.accent : theme.textSecondary.opacity(0.4))
@@ -307,7 +318,7 @@ private struct Breadcrumb: View {
                         HStack(spacing: 4) {
                             ForEach(Array(path.dropFirst().enumerated()), id: \.element.id) { idx, node in
                                 Image(systemName: "chevron.compact.right")
-                                    .font(.system(size: 10))
+                                    .font(theme.font(10))
                                     .foregroundStyle(theme.textSecondary)
                                 segment(node, isCurrent: idx == path.count - 2)
                                     .id(node.id)
@@ -327,12 +338,12 @@ private struct Breadcrumb: View {
                 // image, compressed content) is spelled out instead of hidden.
                 if let d = sel.divergence {
                     Text("\(Format.bytes(d.onDisk)) · \(Format.bytes(d.apparent)) apparent")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .font(theme.font(11, .medium).monospacedDigit())
                         .foregroundStyle(theme.textSecondary)
                         .help(d.summary)
                 } else {
                     Text(Format.bytes(sel.sizeOnDisk))
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .font(theme.font(11, .medium).monospacedDigit())
                         .foregroundStyle(theme.textSecondary)
                 }
             }
@@ -342,7 +353,7 @@ private struct Breadcrumb: View {
     private func segment(_ node: FSNode, isCurrent: Bool) -> some View {
         Button { controller.navigate(to: node) } label: {
             Text(node.name)
-                .font(.system(size: 12, weight: isCurrent ? .semibold : .medium))
+                .font(theme.font(12, isCurrent ? .semibold : .medium))
                 .foregroundStyle(isCurrent ? theme.textPrimary : theme.accent)
                 .lineLimit(1)
         }
@@ -396,7 +407,7 @@ private struct ToolbarBar: View {
             }
 
             if controller.root != nil {
-                Divider().frame(height: 22).overlay(theme.separator)
+                Divider().frame(height: theme.scaled(22)).overlay(theme.separator)
                 StatsStrip(controller: controller)
             }
 
@@ -480,6 +491,7 @@ private struct ToolbarBar: View {
         // a narrow window (button labels, stats) wraps and the bar grows taller
         // instead of the content shrinking (#12).
         .lineLimit(1)
+        .font(theme.font(13)).controlSize(theme.controlSize)
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .background(theme.panelBackground)
@@ -487,11 +499,11 @@ private struct ToolbarBar: View {
 
     private var searchField: some View {
         HStack(spacing: 5) {
-            Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(theme.textSecondary)
+            Image(systemName: "magnifyingglass").font(theme.font(11)).foregroundStyle(theme.textSecondary)
             TextField("Search folders…", text: $searchText)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .frame(minWidth: 60, maxWidth: 150)
+                .font(theme.font(12))
+                .frame(minWidth: theme.scaled(60), maxWidth: theme.scaled(150))
                 .focused($searchFocused)
                 .onSubmit { applySearch(searchText) }
                 .onChange(of: searchText) { _, query in debounceSearch(query) }
@@ -503,7 +515,7 @@ private struct ToolbarBar: View {
                 }
             if !searchText.isEmpty {
                 Button { searchText = ""; applySearch("") } label: {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 11))
+                    Image(systemName: "xmark.circle.fill").font(theme.font(11))
                 }
                 .buttonStyle(.plain).foregroundStyle(theme.textSecondary)
                 .help("Clear the search and show the whole tree again")
@@ -598,10 +610,10 @@ private struct Stat: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(value)
-                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                .font(theme.font(13, .semibold).monospacedDigit())
                 .foregroundStyle(accent ? theme.accent : theme.textPrimary)
             Text(label)
-                .font(.system(size: 9, weight: .medium))
+                .font(theme.font(9, .medium))
                 .foregroundStyle(theme.textSecondary)
                 .textCase(.uppercase)
         }
@@ -626,7 +638,9 @@ private struct EmptyState: View {
     @State private var kubeContexts: [K8sContext] = []
     @State private var showingRemote = false
 
-    private let columns = [GridItem(.adaptive(minimum: 230, maximum: 320), spacing: 14)]
+    private var columns: [GridItem] {
+        [GridItem(.adaptive(minimum: theme.scaled(230), maximum: theme.scaled(320)), spacing: 14)]
+    }
     /// The disks row uses fixed columns so the cleanup card can be pinned to
     /// the rightmost one whatever the volume count.
     private let diskColumns = Array(repeating: GridItem(.flexible(), spacing: 14), count: 3)
@@ -636,13 +650,13 @@ private struct EmptyState: View {
             VStack(spacing: 26) {
                 VStack(spacing: 8) {
                     Image(systemName: "chart.pie.fill")
-                        .font(.system(size: 48))
+                        .font(theme.font(48))
                         .foregroundStyle(theme.accent.opacity(0.9))
                     Text("SpaceMatters")
-                        .font(.system(size: 24, weight: .bold))
+                        .font(theme.font(24, .bold))
                         .foregroundStyle(theme.textPrimary)
                     Text("Choose what to analyze")
-                        .font(.system(size: 13))
+                        .font(theme.font(13))
                         .foregroundStyle(theme.textSecondary)
                 }
                 .padding(.top, 40)
@@ -659,7 +673,7 @@ private struct EmptyState: View {
                         ForEach(0..<pad, id: \.self) { _ in Color.clear }
                         CleanupCard(theme: theme) { app.analyzeCleanup() }
                     }
-                    .frame(maxWidth: 780)
+                    .frame(maxWidth: theme.scaled(780))
                 }
 
                 if !vms.isEmpty {
@@ -699,7 +713,7 @@ private struct EmptyState: View {
                     }
                 }
 
-                Color.clear.frame(height: 24)
+                Color.clear.frame(height: theme.scaled(24))
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 40)
@@ -716,7 +730,7 @@ private struct EmptyState: View {
         .overlay(alignment: .topTrailing) {
             Button { isDark.toggle() } label: {
                 Image(systemName: isDark ? "sun.max.fill" : "moon.fill")
-                    .font(.system(size: 14))
+                    .font(theme.font(14))
             }
             .buttonStyle(.plain)
             .foregroundStyle(theme.textSecondary)
@@ -737,12 +751,12 @@ private struct EmptyState: View {
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
+                .font(theme.font(11, .semibold))
                 .foregroundStyle(theme.textSecondary)
                 .textCase(.uppercase)
             content()
         }
-        .frame(maxWidth: 780)
+        .frame(maxWidth: theme.scaled(780))
     }
 
     private func reload() {
@@ -771,14 +785,14 @@ private struct VolumeCard: View {
                 Image(nsImage: volume.icon)
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: 32, height: 32)
+                    .frame(width: theme.scaled(32), height: theme.scaled(32))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(volume.name)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(theme.font(13, .semibold))
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                     Text(volume.kindLabel)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(theme.font(10, .medium))
                         .foregroundStyle(theme.textSecondary)
                         .textCase(.uppercase)
                 }
@@ -793,7 +807,7 @@ private struct VolumeCard: View {
                         .frame(width: max(2, geo.size.width * volume.usedFraction))
                 }
             }
-            .frame(height: 6)
+            .frame(height: theme.scaled(6))
 
             HStack {
                 // Percentage is a redundant, colour-blind-safe channel for the bar (J10.2).
@@ -801,13 +815,13 @@ private struct VolumeCard: View {
                     .foregroundStyle(theme.textSecondary)
                 Spacer()
                 Label("Analyze", systemImage: "play.fill")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(theme.font(10, .semibold))
                     .foregroundStyle(hovering ? theme.accent : theme.textSecondary)
             }
-            .font(.system(size: 10).monospacedDigit())
+            .font(theme.font(10).monospacedDigit())
         }
         .padding(14)
-        .frame(height: splashCardHeight, alignment: .top)
+        .frame(height: theme.scaled(splashCardHeight), alignment: .top)
         .background(
             RoundedRectangle(cornerRadius: 12)
                 .fill(theme.panelBackground)
@@ -849,16 +863,16 @@ private struct CleanupCard: View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 24))
+                    .font(theme.font(24))
                     .foregroundStyle(theme.accent)
-                    .frame(width: 32, height: 32)
+                    .frame(width: theme.scaled(32), height: theme.scaled(32))
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Low-Hanging Fruits")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(theme.font(13, .semibold))
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                     Text("Safe cleanup")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(theme.font(10, .medium))
                         .foregroundStyle(theme.textSecondary)
                         .textCase(.uppercase)
                 }
@@ -866,7 +880,7 @@ private struct CleanupCard: View {
             }
 
             Capsule().fill(theme.barTrack)
-                .frame(height: 6)
+                .frame(height: theme.scaled(6))
 
             HStack {
                 Text("Trash · DerivedData · npm · NuGet…")
@@ -874,13 +888,13 @@ private struct CleanupCard: View {
                     .lineLimit(1)
                 Spacer()
                 Label("Analyze", systemImage: "play.fill")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(theme.font(10, .semibold))
                     .foregroundStyle(hovering ? theme.accent : theme.textSecondary)
             }
-            .font(.system(size: 10).monospacedDigit())
+            .font(theme.font(10).monospacedDigit())
         }
         .padding(14)
-        .frame(height: splashCardHeight, alignment: .top)
+        .frame(height: theme.scaled(splashCardHeight), alignment: .top)
         .background(RoundedRectangle(cornerRadius: 12).fill(theme.panelBackground))
         .overlay(RoundedRectangle(cornerRadius: 12)
             .strokeBorder(hovering ? theme.accent : theme.separator, lineWidth: hovering ? 2 : 1))
@@ -903,21 +917,21 @@ private struct RemoteCard: View {
     private var label: some View {
         HStack(spacing: 10) {
             Image(systemName: "network")
-                .font(.system(size: 22))
+                .font(theme.font(22))
                 .foregroundStyle(theme.accent)
-                .frame(width: 32, height: 32)
+                .frame(width: theme.scaled(32), height: theme.scaled(32))
             VStack(alignment: .leading, spacing: 1) {
                 Text("Connect to a server…")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(theme.font(13, .semibold))
                     .foregroundStyle(theme.textPrimary)
                 Text("SSH · read-only")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(theme.font(10, .medium))
                     .foregroundStyle(theme.textSecondary)
                     .textCase(.uppercase)
             }
             Spacer()
             Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .semibold))
+                .font(theme.font(11, .semibold))
                 .foregroundStyle(hovering ? theme.accent : theme.textSecondary)
         }
         .padding(14)
@@ -947,7 +961,7 @@ private struct RemoteScanSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Scan a remote server")
-                .font(.system(size: 15, weight: .semibold))
+                .font(theme.font(15, .semibold))
                 .foregroundStyle(theme.textPrimary)
 
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 9) {
@@ -959,13 +973,13 @@ private struct RemoteScanSheet: View {
                 GridRow {
                     Text("").gridCellColumns(1)
                     Toggle("Use sudo (for system paths)", isOn: $useSudo)
-                        .font(.system(size: 11))
+                        .font(theme.font(11))
                         .toggleStyle(.checkbox)
                 }
             }
 
             Text("Uses key-based auth (BatchMode) and GNU `find`. The remote tree is read-only — no Trash or Reveal in Finder.")
-                .font(.system(size: 10))
+                .font(theme.font(10))
                 .foregroundStyle(theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -985,20 +999,21 @@ private struct RemoteScanSheet: View {
                 .disabled(!canScan)
             }
         }
+        .font(theme.font(13)).controlSize(theme.controlSize)
         .padding(20)
-        .frame(width: 420)
+        .frame(width: theme.scaled(420))
         .background(theme.windowBackground)
     }
 
     private func field(_ label: String, _ placeholder: String, text: Binding<String>) -> some View {
         GridRow {
             Text(label)
-                .font(.system(size: 11, weight: .medium))
+                .font(theme.font(11, .medium))
                 .foregroundStyle(theme.textSecondary)
                 .gridColumnAlignment(.trailing)
             TextField(placeholder, text: text)
                 .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12))
+                .font(theme.font(12))
         }
     }
 }
@@ -1027,23 +1042,23 @@ private struct VMCard: View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
                 Image(systemName: icon)
-                    .font(.system(size: 20))
+                    .font(theme.font(20))
                     .foregroundStyle(enabled ? theme.accent : theme.textSecondary)
-                    .frame(width: 32)
+                    .frame(width: theme.scaled(32))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(theme.font(13, .semibold))
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                     Text(subtitle)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(theme.font(10, .medium))
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
                 }
                 Spacer()
                 if !enabled {
                     Text("Stopped")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(theme.font(9, .bold))
                         .foregroundStyle(theme.textSecondary)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Capsule().fill(theme.barTrack))
@@ -1052,12 +1067,12 @@ private struct VMCard: View {
 
             HStack {
                 Text("\(Format.bytes(machine.diskBytes)) VM disk")
-                    .font(.system(size: 10).monospacedDigit())
+                    .font(theme.font(10).monospacedDigit())
                     .foregroundStyle(theme.textSecondary)
                 Spacer()
                 if enabled {
                     Label("Analyze", systemImage: "play.fill")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(theme.font(10, .semibold))
                         .foregroundStyle(hovering ? theme.accent : theme.textSecondary)
                 }
             }
@@ -1090,26 +1105,26 @@ private struct ContainerEngineCard: View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
                 Image(systemName: "square.stack.3d.up.fill")
-                    .font(.system(size: 20))
+                    .font(theme.font(20))
                     .foregroundStyle(theme.accent)
-                    .frame(width: 32)
+                    .frame(width: theme.scaled(32))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(engine.displayName)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(theme.font(13, .semibold))
                         .foregroundStyle(theme.textPrimary)
                     Text("Images, layers & volumes")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(theme.font(10, .medium))
                         .foregroundStyle(theme.textSecondary)
                 }
                 Spacer()
             }
             HStack {
                 Text("Container engine")
-                    .font(.system(size: 10))
+                    .font(theme.font(10))
                     .foregroundStyle(theme.textSecondary)
                 Spacer()
                 Label("Analyze", systemImage: "play.fill")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(theme.font(10, .semibold))
                     .foregroundStyle(hovering ? theme.accent : theme.textSecondary)
             }
         }
@@ -1140,26 +1155,26 @@ private struct KubeContextCard: View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
                 Image(systemName: "sailboat.fill")
-                    .font(.system(size: 20)).foregroundStyle(theme.accent).frame(width: 32)
+                    .font(theme.font(20)).foregroundStyle(theme.accent).frame(width: theme.scaled(32))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(context.name)
-                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(theme.textPrimary)
+                        .font(theme.font(13, .semibold)).foregroundStyle(theme.textPrimary)
                         .lineLimit(1).truncationMode(.middle)
                     Text("PVCs · usage · storage")
-                        .font(.system(size: 10, weight: .medium)).foregroundStyle(theme.textSecondary)
+                        .font(theme.font(10, .medium)).foregroundStyle(theme.textSecondary)
                 }
                 Spacer()
                 if context.isCurrent {
-                    Text("current").font(.system(size: 9, weight: .bold)).foregroundStyle(theme.accent)
+                    Text("current").font(theme.font(9, .bold)).foregroundStyle(theme.accent)
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(Capsule().fill(theme.badgeFill(theme.accent)))
                 }
             }
             HStack {
-                Text("Kube context").font(.system(size: 10)).foregroundStyle(theme.textSecondary)
+                Text("Kube context").font(theme.font(10)).foregroundStyle(theme.textSecondary)
                 Spacer()
                 Label("Analyze", systemImage: "play.fill")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(theme.font(10, .semibold))
                     .foregroundStyle(hovering ? theme.accent : theme.textSecondary)
             }
         }
@@ -1184,7 +1199,7 @@ struct PrimaryButtonStyle: ButtonStyle {
     @Environment(\.theme) private var theme
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 12, weight: .semibold))
+            .font(theme.font(12, .semibold))
             .foregroundStyle(.white)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)

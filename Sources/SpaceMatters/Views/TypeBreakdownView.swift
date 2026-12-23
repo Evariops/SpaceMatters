@@ -12,17 +12,17 @@ struct TypeBreakdownView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("File types")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(theme.font(11, .semibold))
                     .foregroundStyle(theme.textSecondary)
                 if controller.selectedExt != nil {
                     Button { controller.toggleExt(controller.selectedExt!) } label: {
-                        Text("clear filter").font(.system(size: 10, weight: .medium)).foregroundStyle(theme.accent)
+                        Text("clear filter").font(theme.font(10, .medium)).foregroundStyle(theme.accent)
                     }
                     .buttonStyle(.plain)
                 }
                 Spacer()
                 Text(rows.count < ScanController.typeRowLimit ? "\(rows.count)" : "\(ScanController.typeRowLimit) largest")
-                    .font(.system(size: 10).monospacedDigit())
+                    .font(theme.font(10).monospacedDigit())
                     .foregroundStyle(theme.textSecondary)
                     .help(rows.count < ScanController.typeRowLimit ? ""
                           : "Only the \(ScanController.typeRowLimit) types that take the most space are listed.")
@@ -72,13 +72,13 @@ private struct TypeRow: View {
         HStack(spacing: 8) {
             RoundedRectangle(cornerRadius: 2)
                 .fill(theme.color(forHashable: row.name))
-                .frame(width: 10, height: 10)
+                .frame(width: theme.scaled(10), height: theme.scaled(10))
 
             Text(row.name)
-                .font(.system(size: 12))
+                .font(theme.font(12))
                 .foregroundStyle(theme.textPrimary)
                 .lineLimit(1)
-                .frame(width: 110, alignment: .leading)
+                .frame(width: theme.scaled(110), alignment: .leading)
 
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
@@ -88,20 +88,20 @@ private struct TypeRow: View {
                         .frame(width: max(0, geo.size.width * fraction))
                 }
             }
-            .frame(height: 5)
+            .frame(height: theme.scaled(5))
 
             Text(Format.bytes(row.physical))
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .font(theme.font(11, .medium).monospacedDigit())
                 .foregroundStyle(theme.textSecondary)
-                .frame(width: 66, alignment: .trailing)
+                .frame(width: theme.scaled(66), alignment: .trailing)
                 // Disk-image types (.raw, .ext4…) can declare far more than they
                 // occupy — the tooltip carries the apparent size and the why.
                 .help(row.divergence?.summary ?? "")
 
             Text(Format.count(row.count))
-                .font(.system(size: 10).monospacedDigit())
+                .font(theme.font(10).monospacedDigit())
                 .foregroundStyle(theme.textSecondary)
-                .frame(width: 56, alignment: .trailing)
+                .frame(width: theme.scaled(56), alignment: .trailing)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)

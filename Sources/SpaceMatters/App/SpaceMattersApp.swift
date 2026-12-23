@@ -146,6 +146,7 @@ struct SpaceMattersApp: App {
                        : "Clear LLM Verdicts") { app.filesystem.clearVerdicts() }
                     .disabled(app.filesystem.verdictCount == 0)
             }
+            InterfaceScaleCommands()
         }
     }
 }

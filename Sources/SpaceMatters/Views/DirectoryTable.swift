@@ -41,7 +41,7 @@ struct DirectoryTable: NSViewRepresentable {
         table.allowsEmptySelection = true
         table.allowsColumnReordering = false
         table.allowsColumnResizing = false
-        table.rowHeight = 22
+        table.rowHeight = OutlineRowView.rowHeight(theme)
         table.intercellSpacing = NSSize(width: 0, height: 0)
         table.gridStyleMask = []
         table.dataSource = coord
@@ -73,6 +73,7 @@ struct DirectoryTable: NSViewRepresentable {
         coord.requestTrash = requestTrash
         coord.reportError = reportError
         coord.quickLook = quickLook
+        coord.applyRowHeight()
         coord.update(rows: rows)
     }
 
@@ -132,6 +133,21 @@ struct DirectoryTable: NSViewRepresentable {
             applyingSelection = false
 
             scrollToRevealTargetIfNeeded()
+        }
+
+        /// Follow the interface size, keeping the row at the top of the list there.
+        func applyRowHeight() {
+            let height = OutlineRowView.rowHeight(theme)
+            guard let table, table.rowHeight != height else { return }
+            let visible = table.rows(in: table.visibleRect)
+            table.rowHeight = height
+            // Rows prepared just outside the visible ones keep the old text
+            // otherwise; `update` puts the selection back.
+            applyingSelection = true
+            table.reloadData()
+            applyingSelection = false
+            guard visible.length > 0, visible.location > 0 else { return }
+            table.scroll(NSPoint(x: 0, y: table.rect(ofRow: visible.location).minY))
         }
 
         private func refreshVisibleCells() {
@@ -300,8 +316,8 @@ struct DirectoryTable: NSViewRepresentable {
             guard row >= 0, row < rows.count else { return false }
             let r = rows[row]
             guard r.isExpandable, case .directory(let node) = r.kind else { return false }
-            let leading = CGFloat(r.depth) * 14 + 8
-            guard pointX >= leading && pointX <= leading + 12 else { return false }
+            let leading = OutlineRowView.indent(depth: r.depth, theme: theme)
+            guard pointX >= leading && pointX <= leading + OutlineRowView.chevronWidth(theme) else { return false }
             controller.toggleExpanded(node)
             return true
         }

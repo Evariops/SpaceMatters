@@ -71,7 +71,7 @@ private struct HoverLabel: View {
             if let verdict {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Image(systemName: verdict.verdict.symbol)
-                        .font(.system(size: 9))
+                        .font(theme.font(9))
                         .foregroundStyle(theme.verdictColor(verdict.verdict))
                     Text(verdict.verdict.label)
                         .foregroundStyle(theme.textPrimary)
@@ -81,10 +81,10 @@ private struct HoverLabel: View {
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(2)
                 }
-                .frame(maxWidth: 380, alignment: .leading)
+                .frame(maxWidth: theme.scaled(380), alignment: .leading)
             }
         }
-        .font(.system(size: 11, weight: .medium))
+        .font(theme.font(11, .medium))
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
         .background(
@@ -131,16 +131,16 @@ struct MapUnavailableView: View {
     var body: some View {
         VStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 26))
+                .font(theme.font(26))
                 .foregroundStyle(theme.textSecondary)
             Text("GPU rendering unavailable")
-                .font(.system(size: 13, weight: .semibold))
+                .font(theme.font(13, .semibold))
                 .foregroundStyle(theme.textPrimary)
             Text("SpaceMatters draws its maps with Metal, which this machine doesn't provide.")
-                .font(.system(size: 11))
+                .font(theme.font(11))
                 .foregroundStyle(theme.textSecondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 320)
+                .frame(maxWidth: theme.scaled(320))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .combine)

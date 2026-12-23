@@ -19,16 +19,16 @@ struct KubernetesResultView: View {
                     if controller.state == .loading {
                         ProgressView()
                         Text("Querying \(controller.contextName)…")
-                            .font(.system(size: 12)).foregroundStyle(theme.textSecondary)
+                            .font(theme.font(12)).foregroundStyle(theme.textSecondary)
                     } else {
                         // .ready with no PVCs: an empty/inaccessible context, not a
                         // hang. (A dead context now times out via ProcessRunner.)
                         Image(systemName: "tray")
-                            .font(.system(size: 28)).foregroundStyle(theme.textSecondary)
+                            .font(theme.font(28)).foregroundStyle(theme.textSecondary)
                         Text("No PVCs in “\(controller.contextName)”")
-                            .font(.system(size: 13, weight: .medium)).foregroundStyle(theme.textPrimary)
+                            .font(theme.font(13, .medium)).foregroundStyle(theme.textPrimary)
                         Text("The context has no PersistentVolumeClaims, or access to them was denied.")
-                            .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
+                            .font(theme.font(11)).foregroundStyle(theme.textSecondary)
                             .multilineTextAlignment(.center)
                     }
                 }
@@ -39,9 +39,9 @@ struct KubernetesResultView: View {
                 Divider().overlay(theme.separator)
                 HSplitView {
                     K8sOutlineView(controller: controller)
-                        .frame(minWidth: 340, idealWidth: 440, maxWidth: 680)
+                        .frame(minWidth: theme.scaled(340), idealWidth: theme.scaled(440), maxWidth: theme.scaled(680))
                     K8sTreemap(controller: controller)
-                        .frame(minWidth: 360)
+                        .frame(minWidth: theme.scaled(360))
                 }
             }
         }
@@ -54,15 +54,15 @@ struct KubernetesResultView: View {
                 .buttonStyle(.plain).foregroundStyle(theme.textPrimary)
             Button(action: controller.refresh) { Label("Refresh", systemImage: "arrow.clockwise") }
                 .buttonStyle(.plain).foregroundStyle(theme.textPrimary)
-            Divider().frame(height: 22).overlay(theme.separator)
+            Divider().frame(height: theme.scaled(22)).overlay(theme.separator)
             Text(controller.contextName)
-                .font(.system(size: 13, weight: .semibold)).foregroundStyle(theme.textPrimary)
+                .font(theme.font(13, .semibold)).foregroundStyle(theme.textPrimary)
 
             if controller.state == .loading {
                 ProgressView().controlSize(.small).scaleEffect(0.8)
                 if controller.nodesTotal > 0 {
                     Text("usage \(controller.nodesScanned)/\(controller.nodesTotal) nodes")
-                        .font(.system(size: 10)).foregroundStyle(theme.textSecondary)
+                        .font(theme.font(10)).foregroundStyle(theme.textSecondary)
                 }
             }
 
@@ -81,6 +81,7 @@ struct KubernetesResultView: View {
                 .buttonStyle(.plain).foregroundStyle(theme.textSecondary)
                 .accessibilityLabel(isDark ? "Switch to light theme" : "Switch to dark theme")
         }
+        .font(theme.font(13)).controlSize(theme.controlSize)
         .padding(.horizontal, 14).padding(.vertical, 9)
         .background(theme.panelBackground)
     }
@@ -106,12 +107,12 @@ struct KubernetesResultView: View {
 
     private func statCard(_ title: String, value: String, sub: String, warn: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title.uppercased()).font(.system(size: 9, weight: .bold)).foregroundStyle(theme.textSecondary)
-            Text(value).font(.system(size: 17, weight: .semibold).monospacedDigit())
+            Text(title.uppercased()).font(theme.font(9, .bold)).foregroundStyle(theme.textSecondary)
+            Text(value).font(theme.font(17, .semibold).monospacedDigit())
                 .foregroundStyle(warn ? theme.warning : theme.textPrimary)
-            Text(sub).font(.system(size: 10)).foregroundStyle(theme.textSecondary)
+            Text(sub).font(theme.font(10)).foregroundStyle(theme.textSecondary)
         }
-        .frame(width: 160, alignment: .leading).padding(12)
+        .frame(width: theme.scaled(160), alignment: .leading).padding(12)
         .background(RoundedRectangle(cornerRadius: 10).fill(theme.windowBackground))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(theme.separator))
     }
@@ -187,21 +188,21 @@ private struct RowMetrics: View {
         HStack(spacing: 8) {
             ZStack(alignment: .leading) {
                 Capsule().fill(theme.barTrack)
-                Capsule().fill(barColor).frame(width: max(2, 90 * min(1, sizeFraction)))
+                Capsule().fill(barColor).frame(width: max(2, theme.scaled(90) * min(1, sizeFraction)))
             }
-            .frame(width: 90, height: 6)
+            .frame(width: theme.scaled(90), height: theme.scaled(6))
 
             if let usageFraction {
-                PieGauge(fraction: usageFraction).frame(width: 13, height: 13)
+                PieGauge(fraction: usageFraction).frame(width: theme.scaled(13), height: theme.scaled(13))
             } else {
-                Color.clear.frame(width: 13, height: 13)
+                Color.clear.frame(width: theme.scaled(13), height: theme.scaled(13))
             }
 
             // Unknown is not zero: no figure until a node reported one.
             Text("\(usageFraction == nil ? "—" : Format.bytes(used)) / \(Format.bytes(capacity))")
-                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                .font(theme.font(10, .medium).monospacedDigit())
                 .foregroundStyle(theme.textSecondary)
-                .frame(width: 126, alignment: .trailing)
+                .frame(width: theme.scaled(126), alignment: .trailing)
         }
     }
 }
@@ -256,30 +257,30 @@ private struct TreeHeaderRow: View {
             .overlay(alignment: .leading) {
                 Button(action: onToggle) {
                     Image(systemName: "chevron.right").rotationEffect(.degrees(row.isExpanded ? 90 : 0))
-                        .font(.system(size: 9, weight: .bold)).foregroundStyle(theme.textSecondary)
-                        .frame(width: 12).frame(maxHeight: .infinity)
+                        .font(theme.font(9, .bold)).foregroundStyle(theme.textSecondary)
+                        .frame(width: theme.scaled(12)).frame(maxHeight: .infinity)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(RowButtonStyle())
                 .accessibilityLabel(row.isExpanded ? "Collapse \(name)" : "Expand \(name)")
-                .padding(.leading, CGFloat(row.depth) * 14 + 8)
+                .padding(.leading, theme.scaled(CGFloat(row.depth) * 14 + 8))
             }
             .onHover { hovering = $0 }
     }
 
     private var label: some View {
         HStack(spacing: 6) {
-            Color.clear.frame(width: 12, height: 1)   // the chevron's place
-            if let swatch { RoundedRectangle(cornerRadius: 2).fill(swatch).frame(width: 9, height: 9) }
-            if let icon { Image(systemName: icon).font(.system(size: 10)).foregroundStyle(theme.textSecondary).frame(width: 14) }
-            Text(name).font(.system(size: 12, weight: bold ? .semibold : .regular))
+            Color.clear.frame(width: theme.scaled(12), height: 1)   // the chevron's place
+            if let swatch { RoundedRectangle(cornerRadius: 2).fill(swatch).frame(width: theme.scaled(9), height: theme.scaled(9)) }
+            if let icon { Image(systemName: icon).font(theme.font(10)).foregroundStyle(theme.textSecondary).frame(width: theme.scaled(14)) }
+            Text(name).font(theme.font(12, bold ? .semibold : .regular))
                 .foregroundStyle(theme.textPrimary).lineLimit(1).truncationMode(.middle)
-            Text("\(row.count)").font(.system(size: 10).monospacedDigit()).foregroundStyle(theme.textSecondary)
+            Text("\(row.count)").font(theme.font(10).monospacedDigit()).foregroundStyle(theme.textSecondary)
             Spacer(minLength: 8)
             RowMetrics(sizeFraction: row.sizeFraction, barColor: barColor, usageFraction: row.usageFraction,
                        used: row.used, capacity: row.capacity)
         }
-        .padding(.leading, CGFloat(row.depth) * 14 + 8).padding(.trailing, 10).padding(.vertical, 4)
+        .padding(.leading, theme.scaled(CGFloat(row.depth) * 14 + 8)).padding(.trailing, 10).padding(.vertical, 4)
         .background(isSelected ? theme.rowSelected : (hovering ? theme.rowHover : .clear))
         .contentShape(Rectangle())
     }
@@ -308,8 +309,8 @@ private struct PVCRow: View {
     private var label: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
-                Text(pvc.name).font(.system(size: 12)).foregroundStyle(theme.textPrimary).lineLimit(1).truncationMode(.middle)
-                Text(pvc.storageClass).font(.system(size: 9)).foregroundStyle(theme.textSecondary).lineLimit(1)
+                Text(pvc.name).font(theme.font(12)).foregroundStyle(theme.textPrimary).lineLimit(1).truncationMode(.middle)
+                Text(pvc.storageClass).font(theme.font(9)).foregroundStyle(theme.textSecondary).lineLimit(1)
                 Spacer(minLength: 6)
                 // On the selection's blue, a coloured badge sinks: plain text there.
                 badge(pvc.accessShort, color: isSelected ? theme.textPrimary : theme.accent)
@@ -321,13 +322,13 @@ private struct PVCRow: View {
                            used: pvc.used ?? 0, capacity: pvc.capacity)
             }
         }
-        .padding(.leading, CGFloat(row.depth) * 14 + 8).padding(.trailing, 10).padding(.vertical, 5)
+        .padding(.leading, theme.scaled(CGFloat(row.depth) * 14 + 8)).padding(.trailing, 10).padding(.vertical, 5)
         .background(isSelected ? theme.rowSelected : (hovering ? theme.rowHover : .clear))
         .contentShape(Rectangle())
     }
 
     private func badge(_ text: String, color: Color) -> some View {
-        Text(text).font(.system(size: 8, weight: .bold)).foregroundStyle(color)
+        Text(text).font(theme.font(8, .bold)).foregroundStyle(color)
             .padding(.horizontal, 4).padding(.vertical, 1).background(Capsule().fill(theme.badgeFill(color)))
     }
     private func copy(_ s: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string) }
@@ -384,7 +385,7 @@ private struct K8sTreemap: View {
                     Text(controller.metric == .used
                          ? "No usage reported yet. Switch to Capacity to see every volume."
                          : "No volume has a size to show.")
-                        .font(.system(size: 12)).foregroundStyle(theme.textSecondary)
+                        .font(theme.font(12)).foregroundStyle(theme.textSecondary)
                         .multilineTextAlignment(.center).padding()
                 }
             }
@@ -445,7 +446,7 @@ private struct K8sTreemap: View {
             Text("\(pvc.namespace)/\(pvc.name)").foregroundStyle(theme.textPrimary).lineLimit(1)
             Text(usage).foregroundStyle(theme.textSecondary)
         }
-        .font(.system(size: 11, weight: .medium))
+        .font(theme.font(11, .medium))
         .padding(.horizontal, 9).padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 7).fill(theme.panelBackground.opacity(0.95))
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(theme.separator)))

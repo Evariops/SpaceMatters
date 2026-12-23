@@ -23,7 +23,7 @@ struct ContainerResultView: View {
                 VStack(spacing: 10) {
                     ProgressView()
                     Text("Querying \(controller.engineName)…")
-                        .font(.system(size: 12)).foregroundStyle(theme.textSecondary)
+                        .font(theme.font(12)).foregroundStyle(theme.textSecondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(theme.windowBackground)
@@ -113,15 +113,15 @@ struct ContainerResultView: View {
             }
             .buttonStyle(.plain).foregroundStyle(theme.textPrimary)
 
-            Divider().frame(height: 22).overlay(theme.separator)
+            Divider().frame(height: theme.scaled(22)).overlay(theme.separator)
             Text("\(controller.engineName) containers")
-                .font(.system(size: 13, weight: .semibold))
+                .font(theme.font(13, .semibold))
                 .foregroundStyle(theme.textPrimary)
 
             if let action = controller.runningAction {
                 ProgressView().controlSize(.small)
                 Text("\(action)…")
-                    .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(11)).foregroundStyle(theme.textSecondary)
             }
 
             Spacer()
@@ -132,6 +132,7 @@ struct ContainerResultView: View {
             .buttonStyle(.plain).foregroundStyle(theme.textSecondary)
             .accessibilityLabel(isDark ? "Switch to light theme" : "Switch to dark theme")
         }
+        .font(theme.font(13)).controlSize(theme.controlSize)
         .padding(.horizontal, 14).padding(.vertical, 9)
         .background(theme.panelBackground)
     }
@@ -160,18 +161,18 @@ struct ContainerResultView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("ON THIS MAC")
-                    .font(.system(size: 9, weight: .bold)).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(9, .bold)).foregroundStyle(theme.textSecondary)
                 Spacer()
                 Text(disk.machine)
-                    .font(.system(size: 9, weight: .bold)).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(9, .bold)).foregroundStyle(theme.textSecondary)
                     .lineLimit(1).truncationMode(.middle)
             }
             Text(Format.bytes(disk.onDisk))
-                .font(.system(size: 17, weight: .semibold).monospacedDigit())
+                .font(theme.font(17, .semibold).monospacedDigit())
                 .foregroundStyle(theme.textPrimary)
             Button { pending = .trim } label: {
                 Text(controller.runningAction == "Reclaim host disk" ? "Reclaiming…" : "Reclaim host disk")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(theme.font(10, .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 7).padding(.vertical, 3)
                     .background(Capsule().fill(theme.warningFill))
@@ -181,10 +182,10 @@ struct ContainerResultView: View {
             .opacity(controller.runningAction != nil ? 0.5 : 1)
 
             Text(trimFootnote(disk))
-                .font(.system(size: 9)).foregroundStyle(theme.textSecondary)
+                .font(theme.font(9)).foregroundStyle(theme.textSecondary)
                 .lineLimit(2).fixedSize(horizontal: false, vertical: true)
         }
-        .frame(width: 170, alignment: .leading)
+        .frame(width: theme.scaled(170), alignment: .leading)
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10).fill(theme.windowBackground))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(theme.separator))
@@ -211,13 +212,13 @@ struct ContainerResultView: View {
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title.uppercased())
-                    .font(.system(size: 9, weight: .bold)).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(9, .bold)).foregroundStyle(theme.textSecondary)
                 Spacer()
                 Text("\(count)")
-                    .font(.system(size: 9, weight: .bold).monospacedDigit()).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(9, .bold).monospacedDigit()).foregroundStyle(theme.textSecondary)
             }
             Text(Format.bytes(size))
-                .font(.system(size: 17, weight: .semibold).monospacedDigit())
+                .font(theme.font(17, .semibold).monospacedDigit())
                 .foregroundStyle(theme.textPrimary)
             // The button names its *scope*, not a number. Every prune here
             // touches only what nothing references — putting a size on the
@@ -227,7 +228,7 @@ struct ContainerResultView: View {
             if reclaimable > 0 {
                 Button { pending = .prune(prune) } label: {
                     Text("Reclaim unused")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(theme.font(10, .semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7).padding(.vertical, 3)
                         .background(Capsule().fill(theme.warningFill))
@@ -237,13 +238,13 @@ struct ContainerResultView: View {
                 .opacity(controller.runningAction != nil ? 0.5 : 1)
                 .accessibilityLabel("Reclaim unused \(title.lowercased())")
                 Text("\(Format.bytes(reclaimable)) reclaimable")
-                    .font(.system(size: 9)).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(9)).foregroundStyle(theme.textSecondary)
             } else {
                 Text("nothing unused to reclaim")
-                    .font(.system(size: 10)).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(10)).foregroundStyle(theme.textSecondary)
             }
         }
-        .frame(width: 150, alignment: .leading)
+        .frame(width: theme.scaled(150), alignment: .leading)
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10).fill(theme.windowBackground))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(theme.separator))
@@ -316,8 +317,8 @@ struct ContainerResultView: View {
                 let maxLayer = layers.map(\.size).max() ?? 1
                 if layers.isEmpty {
                     Text("  loading layers…")
-                        .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
-                        .padding(.leading, 40 + indent).padding(.vertical, 4)
+                        .font(theme.font(11)).foregroundStyle(theme.textSecondary)
+                        .padding(.leading, theme.scaled(40 + indent)).padding(.vertical, 4)
                 }
                 ForEach(layers) { layer in
                     LayerRow(layer: layer, fraction: ratio(layer.size, maxLayer))
@@ -328,11 +329,11 @@ struct ContainerResultView: View {
 
     private func sectionHeader(_ title: String, count: Int, note: String? = nil) -> some View {
         HStack(spacing: 6) {
-            Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.textSecondary)
-            Text("\(count)").font(.system(size: 10).monospacedDigit()).foregroundStyle(theme.textSecondary)
+            Text(title).font(theme.font(11, .semibold)).foregroundStyle(theme.textSecondary)
+            Text("\(count)").font(theme.font(10).monospacedDigit()).foregroundStyle(theme.textSecondary)
             if let note {
                 Text(note)
-                    .font(.system(size: 9)).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(9)).foregroundStyle(theme.textSecondary)
                     .lineLimit(1).truncationMode(.tail)
             }
             Spacer()
@@ -424,25 +425,25 @@ private struct ImageGroupRow: View {
         HStack(spacing: 6) {
             Image(systemName: "chevron.right")
                 .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                .foregroundStyle(theme.textSecondary).font(.system(size: 9, weight: .bold))
-                .frame(width: 12)
+                .foregroundStyle(theme.textSecondary).font(theme.font(9, .bold))
+                .frame(width: theme.scaled(12))
 
             Image(systemName: "square.stack.3d.up.fill")
-                .foregroundStyle(theme.accent).font(.system(size: 11)).frame(width: 14)
+                .foregroundStyle(theme.accent).font(theme.font(11)).frame(width: theme.scaled(14))
 
             VStack(alignment: .leading, spacing: 0) {
                 Text(group.name)
-                    .font(.system(size: 12, weight: .medium)).foregroundStyle(theme.textPrimary)
+                    .font(theme.font(12, .medium)).foregroundStyle(theme.textPrimary)
                     .lineLimit(1).truncationMode(.middle)
                 Text(subtitle)
-                    .font(.system(size: 9)).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(9)).foregroundStyle(theme.textSecondary)
             }
 
             Spacer(minLength: 8)
 
             if group.unusedCount > 0 {
                 Text("\(group.unusedCount) unused")
-                    .font(.system(size: 9, weight: .bold)).foregroundStyle(theme.warning)
+                    .font(theme.font(9, .bold)).foregroundStyle(theme.warning)
                     .padding(.horizontal, 5).padding(.vertical, 1)
                     .background(Capsule().fill(theme.badgeFill(theme.warning)))
             }
@@ -454,12 +455,12 @@ private struct ImageGroupRow: View {
                         .frame(width: max(0, geo.size.width * fraction))
                 }
             }
-            .frame(width: 70, height: 5)
+            .frame(width: theme.scaled(70), height: theme.scaled(5))
 
             Text(Format.bytes(group.size))
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .font(theme.font(11, .medium).monospacedDigit())
                 .foregroundStyle(theme.textSecondary)
-                .frame(width: 66, alignment: .trailing)
+                .frame(width: theme.scaled(66), alignment: .trailing)
         }
         .padding(.horizontal, 10).padding(.vertical, 5)
         .background(hovering ? theme.rowHover : .clear)
@@ -508,35 +509,35 @@ private struct ImageRow: View {
         HStack(spacing: 6) {
             Image(systemName: "chevron.right")
                 .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                .foregroundStyle(theme.textSecondary).font(.system(size: 9, weight: .bold))
-                .frame(width: 12)
+                .foregroundStyle(theme.textSecondary).font(theme.font(9, .bold))
+                .frame(width: theme.scaled(12))
 
             Image(systemName: "shippingbox.fill")
-                .foregroundStyle(image.inUse ? theme.accent : theme.textSecondary).font(.system(size: 11)).frame(width: 14)
+                .foregroundStyle(image.inUse ? theme.accent : theme.textSecondary).font(theme.font(11)).frame(width: theme.scaled(14))
 
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 5) {
-                    Text(image.name).font(.system(size: 12)).foregroundStyle(theme.textPrimary).lineLimit(1).truncationMode(.middle)
+                    Text(image.name).font(theme.font(12)).foregroundStyle(theme.textPrimary).lineLimit(1).truncationMode(.middle)
                     // The name of a superseded image is the tag it *lost*, so
                     // the badge is not decoration: without it the row claims a
                     // tag that now points somewhere else.
                     if let badge = image.origin.badge {
                         Text(badge)
-                            .font(.system(size: 8, weight: .bold))
+                            .font(theme.font(8, .bold))
                             .foregroundStyle(theme.textSecondary)
                             .padding(.horizontal, 4).padding(.vertical, 1)
                             .background(Capsule().fill(theme.textSecondary.opacity(0.14)))
                     }
                 }
                 Text(caption)
-                    .font(.system(size: 9).monospaced()).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(9).monospaced()).foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
             }
 
             Spacer(minLength: 8)
 
             if !image.inUse {
-                Text("unused").font(.system(size: 9, weight: .bold)).foregroundStyle(theme.warning)
+                Text("unused").font(theme.font(9, .bold)).foregroundStyle(theme.warning)
                     .padding(.horizontal, 5).padding(.vertical, 1)
                     .background(Capsule().fill(theme.badgeFill(theme.warning)))
             }
@@ -547,23 +548,23 @@ private struct ImageRow: View {
                     Capsule().fill(theme.color(forHashable: image.name)).frame(width: max(0, geo.size.width * fraction))
                 }
             }
-            .frame(width: 70, height: 5)
+            .frame(width: theme.scaled(70), height: theme.scaled(5))
 
             VStack(alignment: .trailing, spacing: 0) {
                 Text(Format.bytes(image.size))
-                    .font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(theme.textSecondary)
+                    .font(theme.font(11, .medium).monospacedDigit()).foregroundStyle(theme.textSecondary)
                 // Almost all of this image's bytes are layers other images also
                 // hold: deleting it alone frees the small figure, not the large
                 // one. Shown only when the gap is big enough to mislead.
                 if image.sharesMostOfItsBytes, let unique = image.uniqueSize {
                     Text("\(Format.bytes(unique)) alone")
-                        .font(.system(size: 8).monospacedDigit())
+                        .font(theme.font(8).monospacedDigit())
                         .foregroundStyle(theme.textSecondary)
                 }
             }
-            .frame(width: 76, alignment: .trailing)
+            .frame(width: theme.scaled(76), alignment: .trailing)
         }
-        .padding(.leading, 10 + indent).padding(.trailing, 10).padding(.vertical, 4)
+        .padding(.leading, theme.scaled(10 + indent)).padding(.trailing, 10).padding(.vertical, 4)
         .background(hovering ? theme.rowHover : .clear)
         .contentShape(Rectangle())
     }
@@ -584,7 +585,7 @@ private struct LayerRow: View {
     var body: some View {
         HStack(spacing: 6) {
             Text(layer.command.isEmpty ? "—" : layer.command)
-                .font(.system(size: 10).monospaced())
+                .font(theme.font(10).monospaced())
                 .foregroundStyle(theme.textSecondary)
                 .lineLimit(1).truncationMode(.tail)
 
@@ -596,13 +597,13 @@ private struct LayerRow: View {
                     Capsule().fill(theme.accent.opacity(0.6)).frame(width: max(0, geo.size.width * fraction))
                 }
             }
-            .frame(width: 60, height: 4)
+            .frame(width: theme.scaled(60), height: theme.scaled(4))
 
             Text(Format.bytes(layer.size))
-                .font(.system(size: 10).monospacedDigit()).foregroundStyle(theme.textSecondary)
-                .frame(width: 60, alignment: .trailing)
+                .font(theme.font(10).monospacedDigit()).foregroundStyle(theme.textSecondary)
+                .frame(width: theme.scaled(60), alignment: .trailing)
         }
-        .padding(.leading, 42).padding(.trailing, 10).padding(.vertical, 2)
+        .padding(.leading, theme.scaled(42)).padding(.trailing, 10).padding(.vertical, 2)
     }
 }
 
@@ -613,16 +614,16 @@ private struct ContainerRow: View {
         HStack(spacing: 8) {
             // Full or hollow, green or grey, and spelled out in the caption.
             Image(systemName: container.running ? "circle.fill" : "circle")
-                .font(.system(size: 7))
+                .font(theme.font(7))
                 .foregroundStyle(container.running ? theme.verdictColor(.safe) : theme.textSecondary)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 0) {
-                Text(container.name).font(.system(size: 12)).foregroundStyle(theme.textPrimary).lineLimit(1)
-                Text("\(container.running ? "Running" : "Stopped") · \(container.image)").font(.system(size: 9)).foregroundStyle(theme.textSecondary).lineLimit(1)
+                Text(container.name).font(theme.font(12)).foregroundStyle(theme.textPrimary).lineLimit(1)
+                Text("\(container.running ? "Running" : "Stopped") · \(container.image)").font(theme.font(9)).foregroundStyle(theme.textSecondary).lineLimit(1)
             }
             Spacer()
             if container.size > 0 {
-                Text(Format.bytes(container.size)).font(.system(size: 11).monospacedDigit()).foregroundStyle(theme.textSecondary)
+                Text(Format.bytes(container.size)).font(theme.font(11).monospacedDigit()).foregroundStyle(theme.textSecondary)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 4)
@@ -634,11 +635,11 @@ private struct VolumeRow: View {
     @Environment(\.theme) private var theme
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: "externaldrive.fill").font(.system(size: 10)).foregroundStyle(theme.textSecondary).frame(width: 14)
-            Text(volume.name).font(.system(size: 12)).foregroundStyle(theme.textPrimary).lineLimit(1).truncationMode(.middle)
+            Image(systemName: "externaldrive.fill").font(theme.font(10)).foregroundStyle(theme.textSecondary).frame(width: theme.scaled(14))
+            Text(volume.name).font(theme.font(12)).foregroundStyle(theme.textPrimary).lineLimit(1).truncationMode(.middle)
             Spacer()
             if volume.size > 0 {
-                Text(Format.bytes(volume.size)).font(.system(size: 11).monospacedDigit()).foregroundStyle(theme.textSecondary)
+                Text(Format.bytes(volume.size)).font(theme.font(11).monospacedDigit()).foregroundStyle(theme.textSecondary)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 4)
