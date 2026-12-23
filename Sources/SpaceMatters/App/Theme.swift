@@ -15,8 +15,9 @@ struct Theme {
     /// A length that has to follow the text: a column holding figures, an icon's
     /// box, a card. Gaps and margins stay as they are and leave the text the room.
     func scaled(_ points: CGFloat) -> CGFloat { points * scale }
-    /// AppKit draws its own text in segmented pickers and push buttons, in fixed
-    /// sizes only: the nearest one.
+    /// AppKit draws its own text in segmented pickers, in fixed sizes only: the
+    /// nearest one. Push buttons do better without it: they fit whatever font
+    /// their label carries, but ignore one set around them.
     var controlSize: ControlSize { scale >= 1.25 ? .large : scale < 0.9 ? .small : .regular }
 
     private var palette: ThemePalette { ThemePalette(isDark: isDark) }

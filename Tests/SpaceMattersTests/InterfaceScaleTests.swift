@@ -56,6 +56,14 @@ import Testing
         }
     }
 
+    @Test func aSizeStoredAsTextIsWalkedFromWhereItIsDrawn() throws {
+        try withDefaults { defaults in
+            defaults.set("1.25", forKey: InterfaceScale.defaultsKey)
+            InterfaceScale.enlarge(defaults)
+            #expect(scale(defaults) == 1.5)
+        }
+    }
+
     // MARK: Theme
 
     @Test func atActualSizeTheThemeDrawsTheDesign() {

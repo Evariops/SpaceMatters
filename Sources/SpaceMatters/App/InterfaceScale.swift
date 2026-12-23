@@ -45,8 +45,10 @@ enum InterfaceScale {
     static func reset(_ defaults: UserDefaults = .standard) {
         defaults.set(actualSize, forKey: defaultsKey)
     }
+    /// Read as `@AppStorage` reads it for the window, text included: a plain
+    /// `defaults write … interfaceScale 1.25` stores a string.
     private static func stored(in defaults: UserDefaults) -> Double {
-        defaults.object(forKey: defaultsKey) as? Double ?? actualSize
+        defaults.object(forKey: defaultsKey) == nil ? actualSize : defaults.double(forKey: defaultsKey)
     }
 }
 

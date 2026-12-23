@@ -77,7 +77,8 @@ private struct AssistantPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .font(theme.font(13)).controlSize(theme.controlSize)
+        // Not the toolbar's size, which the popover inherits: see `Theme.controlSize`.
+        .controlSize(.regular)
         .padding(14)
         .frame(width: theme.scaled(380))
         // The toolbar wraps its whole row in `.lineLimit(1)` to stay one line
@@ -98,6 +99,7 @@ private struct AssistantPanel: View {
                 copied = true
             } label: {
                 Label(copied ? "Briefing copied" : "Copy briefing", systemImage: "doc.on.clipboard")
+                    .font(theme.font(13))
             }
             .disabled(!app.canCopyBriefing)
             Text("A few thousand tokens describing what you're looking at. Paste it into any assistant. (⌘⇧C)")
@@ -142,8 +144,11 @@ private struct AssistantPanel: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if let plan { writtenPaths(plan, registers: false) }
                     HStack(spacing: 8) {
-                        Button(plan?.skillIsForeign == true ? "Replace skill" : "Update skill") {
+                        Button {
                             Task { await install() }
+                        } label: {
+                            Text(plan?.skillIsForeign == true ? "Replace skill" : "Update skill")
+                                .font(theme.font(13))
                         }
                         .disabled(busy || plan == nil)
                         if busy { ProgressView().controlSize(.small) }
@@ -183,6 +188,7 @@ private struct AssistantPanel: View {
                         + "this scan and can mark folders on the map."
                 } label: {
                     Label("Copy prompt", systemImage: "text.badge.checkmark")
+                        .font(theme.font(13))
                 }
             }
 
@@ -200,15 +206,19 @@ private struct AssistantPanel: View {
                 if let plan { writtenPaths(plan, registers: cliFound) }
 
                 HStack(spacing: 8) {
-                    Button(cliFound ? "Set up" : "Install skill") {
+                    Button {
                         Task { await install() }
+                    } label: {
+                        Text(cliFound ? "Set up" : "Install skill").font(theme.font(13))
                     }
                     .disabled(busy || plan == nil)
-                    Button("Copy command") {
+                    Button {
                         guard let plan else { return }
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(plan.registerCommand, forType: .string)
                         message = "Command copied — run it in a terminal, then start a new session."
+                    } label: {
+                        Text("Copy command").font(theme.font(13))
                     }
                     .disabled(plan == nil)
                     if busy { ProgressView().controlSize(.small) }
