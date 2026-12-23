@@ -1,5 +1,21 @@
 import Foundation
 
+extension Int64 {
+    /// The nearest representable value, where `Int64(_: Double)` traps: figures
+    /// read from another tool's output can be anything, "nan" included.
+    init(clamping value: Double) {
+        if value.isNaN {
+            self = 0
+        } else if value >= 0x1p63 {
+            self = .max
+        } else if value < -0x1p63 {
+            self = .min
+        } else {
+            self = Int64(value)
+        }
+    }
+}
+
 enum Format {
     /// Localized decimal separator (thread-safe snapshot; formatting can run on
     /// the main actor or the headless CLI thread).
@@ -13,16 +29,21 @@ enum Format {
         let units = ["KiB", "MiB", "GiB", "TiB", "PiB"]
         var size = Double(value) / 1024
         var unit = 0
-        while size >= 1024 && unit < units.count - 1 {
+        // Every threshold is where the *printed* figure changes, not the exact
+        // one: 1023.7 KiB would read "1024 KiB", and 99.97 "100.0".
+        while size >= 1023.5 && unit < units.count - 1 {
             size /= 1024
             unit += 1
         }
         let mantissa: String
-        if size >= 100 { mantissa = String(format: "%.0f", size) }
-        else if size >= 10 { mantissa = String(format: "%.1f", size) }
+        if size >= 99.95 { mantissa = String(format: "%.0f", size) }
+        else if size >= 9.995 { mantissa = String(format: "%.1f", size) }
         else { mantissa = String(format: "%.2f", size) }
-        let localized = decimalSeparator == "." ? mantissa : mantissa.replacingOccurrences(of: ".", with: decimalSeparator)
-        return "\(localized) \(units[unit])"
+        return "\(localized(mantissa)) \(units[unit])"
+    }
+
+    private static func localized(_ number: String) -> String {
+        decimalSeparator == "." ? number : number.replacingOccurrences(of: ".", with: decimalSeparator)
     }
 
     /// Compact integer with thousands separators.
@@ -68,13 +89,12 @@ enum Format {
 
     /// Seconds with one decimal, separator localized like `bytes`.
     static func seconds(_ value: TimeInterval) -> String {
-        let text = String(format: "%.1f s", value)
-        return decimalSeparator == "." ? text : text.replacingOccurrences(of: ".", with: decimalSeparator)
+        localized(String(format: "%.1f s", value))
     }
 
     static func rate(_ value: Double) -> String {
-        if value >= 1000 {
-            return String(format: "%.1fk/s", value / 1000)
+        if value >= 999.5 {
+            return localized(String(format: "%.1fk/s", value / 1000))
         }
         return String(format: "%.0f/s", value)
     }

@@ -17,6 +17,8 @@ import QuartzCore
 /// selection spotlight.
 struct SunburstView: View {
     @Bindable var controller: ScanController
+    /// Shows why a Move to Trash asked from the map removed nothing.
+    let reportError: (String) -> Void
     @Environment(\.theme) private var theme
     @State private var hoverModel = HoverModel()
 
@@ -40,7 +42,8 @@ struct SunburstView: View {
                 highlightVersion: controller.highlightVersion,
                 verdictVersion: controller.verdictVersion,
                 isDark: theme.isDark,
-                onHover: { [hoverModel] in hoverModel.info = $0 }
+                onHover: { [hoverModel] in hoverModel.info = $0 },
+                reportError: reportError
             )
             .overlay(alignment: .bottomLeading) {
                 HoverPill(model: hoverModel)
@@ -71,10 +74,12 @@ private struct SunburstRepresentable: NSViewRepresentable {
     let verdictVersion: Int
     let isDark: Bool
     let onHover: (HoverInfo?) -> Void
+    let reportError: (String) -> Void
 
     func makeNSView(context: Context) -> SunburstNSView {
         let view = SunburstNSView(renderer: renderer)
         view.onHover = onHover
+        view.reportError = reportError
         view.apply(controller: controller, theme: theme, version: version, zoomRoot: zoomRoot,
                    zoomRequestID: zoomRequestID, selection: selection,
                    selectedExt: selectedExt, searchMatchIDs: searchMatchIDs,
@@ -84,6 +89,7 @@ private struct SunburstRepresentable: NSViewRepresentable {
 
     func updateNSView(_ view: SunburstNSView, context: Context) {
         view.onHover = onHover
+        view.reportError = reportError
         view.apply(controller: controller, theme: theme, version: version, zoomRoot: zoomRoot,
                    zoomRequestID: zoomRequestID, selection: selection,
                    selectedExt: selectedExt, searchMatchIDs: searchMatchIDs,
@@ -105,6 +111,7 @@ private struct SunburstRepresentable: NSViewRepresentable {
 /// (double-click, breadcrumb, outline), the camera is free inspection on top.
 final class SunburstNSView: NSView, CALayerDelegate {
     var onHover: ((HoverInfo?) -> Void)?
+    var reportError: ((String) -> Void)?
 
     // Inputs (mirrored from SwiftUI via `apply`).
     private var controller: ScanController?
@@ -148,6 +155,9 @@ final class SunburstNSView: NSView, CALayerDelegate {
     private var lastPrevs: [SunburstWorld.ArcKey: ArcState] = [:]
     private var hovered: SunburstWorld.Arc?
     private var hoveredHole = false
+    /// What the pill shows now, so a refresh that changes nothing stays silent.
+    private var shownHover: HoverInfo?
+    private var hoverRefreshScheduled = false
 
     // Morph clock (structural transitions) + camera animation (navigation fits).
     private var animLink: CADisplayLink?
@@ -331,6 +341,7 @@ final class SunburstNSView: NSView, CALayerDelegate {
         if rootChanged || firstApply {
             // A new scan (or first appearance): fresh camera at fit.
             cancelAnimations()
+            fileAttempts.removeAll()
             fitMode = true
             camera.rect = fitRect(bounds.size)
             rebuildArcs(morph: false)
@@ -418,11 +429,13 @@ final class SunburstNSView: NSView, CALayerDelegate {
     }
 
     /// Keep the viewport inside the fit framing (when smaller) and snap to fit
-    /// (when it would exceed it). Also bounds the zoom-in so Double math stays sane.
+    /// (when it would exceed it). Also bounds the zoom-in: arcs reach the GPU as
+    /// single-precision angles, which past this drift by more than a point. Diving
+    /// into a folder re-roots the wheel and starts over with full precision.
     private func clampedViewport(_ rect: CGRect) -> CGRect {
         var r = rect
         let fit = fitRect(bounds.size)
-        let minW = fit.width / 1_000_000
+        let minW = fit.width / 10_000
         if r.width < minW {
             let f = minW / r.width
             r = CGRect(x: r.midX - r.width * f / 2, y: r.midY - r.height * f / 2,
@@ -470,6 +483,9 @@ final class SunburstNSView: NSView, CALayerDelegate {
     /// instances. `morph` pairs each arc with its previous polar state and
     /// animates the transition (scan ticks, refreshes, re-roots, LOD splits).
     private func rebuildArcs(morph: Bool) {
+        hovered = nil
+        hoveredHole = false
+        scheduleHoverRefresh()
         guard let controller, let displayRoot, bounds.width > 1, bounds.height > 1,
               camera.rect.width > 0, camera.rect.height > 0 else {
             arcs = []; instances = []
@@ -477,14 +493,13 @@ final class SunburstNSView: NSView, CALayerDelegate {
             renderer.upload(instances: [], previous: nil)
             return
         }
-        hovered = nil
-        hoveredHole = false
         let scale = cameraScale
         let result = world.build(root: displayRoot, visible: camera.rect, scale: scale,
                                  needsSpans: false, files: { [weak self] node in
             self?.fileArcs(for: node, controller: controller)
         })
         arcs = result.arcs
+        (hovered, hoveredHole) = hoverTarget(hitUnderPointer())
         builtRect = camera.rect.insetBy(dx: -camera.rect.width * SunburstWorld.buildMargin,
                                         dy: -camera.rect.height * SunburstWorld.buildMargin)
         builtScale = scale
@@ -493,7 +508,7 @@ final class SunburstNSView: NSView, CALayerDelegate {
         // Morph pairing: an arc that existed in the previous build sweeps from
         // the state it was *actually displaying* (mid-morph aware) and
         // cross-fades its colour. An arc that didn't exist appears in place.
-        let doMorph = morph && !lastTargets.isEmpty && !inLiveResize
+        let doMorph = morph && !lastTargets.isEmpty && !inLiveResize && !prefersReducedMotion
         packInstances()
         var previous: [ArcInstance]? = nil
         if doMorph {
@@ -566,9 +581,11 @@ final class SunburstNSView: NSView, CALayerDelegate {
         let drift = cameraScale / builtScale
         let outgrown = !builtRect.contains(camera.rect)
         if outgrown || drift > 1.3 || drift < 0.77 {
-            // Morph on zoom-driven rebuilds (LOD ring splits/merges); pan-driven
-            // edge fills appear instantly.
-            rebuildArcs(morph: drift > 1.3 || drift < 0.77)
+            // Zoom-driven rebuilds morph (LOD ring splits/merges). A pan moves
+            // nothing and its edge fills still appear instantly; there the morph
+            // only cross-fades the brightness, whose reference is the biggest arc
+            // in view and may just have left it.
+            rebuildArcs(morph: true)
         }
     }
 
@@ -629,6 +646,7 @@ final class SunburstNSView: NSView, CALayerDelegate {
 
     private func arcSize(_ arc: SunburstWorld.Arc) -> Int64 {
         if let file = arc.file { return file.size }
+        if arc.isTail { return arc.tailBytes }
         return arc.isFileBlock ? arc.node.directFilesPhysical : arc.node.sizeOnDisk
     }
 
@@ -646,6 +664,7 @@ final class SunburstNSView: NSView, CALayerDelegate {
             }
             return []        // failed/blocked: keep the aggregate block
         }
+        fileAttempts[ObjectIdentifier(node)] = nil
         return items.map {
             FileTileInfo(name: $0.name, size: $0.physical, extName: OutlineRowView.extDisplay($0.name),
                          divergence: $0.divergence)
@@ -756,6 +775,7 @@ final class SunburstNSView: NSView, CALayerDelegate {
         maybeRebuild()
         presentArcs()
         overlayLayer.setNeedsDisplay()
+        scheduleHoverRefresh()
     }
 
     /// Mouse location in top-left view coordinates (the world's orientation).
@@ -767,11 +787,27 @@ final class SunburstNSView: NSView, CALayerDelegate {
     // MARK: Animation clock (camera fits + morphs share one link)
 
     private func animateCamera(to target: CGRect) {
+        // Reduce Motion: arriving is what matters, not the flight.
+        guard !prefersReducedMotion else {
+            landCamera(at: target)
+            presentArcs()
+            return
+        }
         camFrom = camera.rect
         camTo = target
         camStart = -1
         camAnimating = true
+        scheduleHoverRefresh()   // nothing to describe mid-flight
         ensureLink()
+    }
+
+    private func landCamera(at target: CGRect) {
+        camAnimating = false
+        camera.rect = target
+        fitMode = camera.rect == fitRect(bounds.size)
+        maybeRebuild()
+        overlayLayer.setNeedsDisplay()
+        scheduleHoverRefresh()
     }
 
     private func startMorph() {
@@ -794,11 +830,7 @@ final class SunburstNSView: NSView, CALayerDelegate {
             let t = min(1, (link.timestamp - camStart) / Self.camDuration)
             camera.rect = interpolatedViewport(easeInOut(t))
             if t >= 1 {
-                camAnimating = false
-                camera.rect = camTo
-                fitMode = camera.rect == fitRect(bounds.size)
-                maybeRebuild()
-                overlayLayer.setNeedsDisplay()
+                landCamera(at: camTo)
             } else {
                 active = true
             }
@@ -1057,39 +1089,57 @@ final class SunburstNSView: NSView, CALayerDelegate {
     override func mouseMoved(with event: NSEvent) {
         guard !camAnimating else { return }
         let hit = hitAt(convert(event.locationInWindow, from: nil))
-        var newArc: SunburstWorld.Arc?
-        var newHole = false
-        var info: HoverInfo?
-        switch hit {
-        case .arc(let arc):
-            newArc = arc
-            info = hoverInfo(for: arc)
-        case .hole:
-            newHole = true
-            if let displayRoot {
-                info = HoverInfo(title: displayRoot.name, isDirectory: true,
-                                 sizeText: Self.sizeText(onDisk: displayRoot.sizeOnDisk,
-                                                         divergence: displayRoot.divergence))
-            }
-        case nil:
-            break
-        }
+        let (newArc, newHole) = hoverTarget(hit)
         let arcChanged = newArc?.a0 != hovered?.a0 || newArc?.r0 != hovered?.r0
             || (newArc == nil) != (hovered == nil)
-        if arcChanged || newHole != hoveredHole {
-            hovered = newArc
-            hoveredHole = newHole
-            overlayLayer.setNeedsDisplay()
-            onHover?(info)
+        if arcChanged || newHole != hoveredHole { setHover(hit) }
+    }
+
+    override func mouseExited(with event: NSEvent) { setHover(nil) }
+
+    private func hoverTarget(_ hit: Hit?) -> (arc: SunburstWorld.Arc?, hole: Bool) {
+        switch hit {
+        case .arc(let arc): return (arc, false)
+        case .hole: return (nil, true)
+        case nil: return (nil, false)
         }
     }
 
-    override func mouseExited(with event: NSEvent) {
-        guard hovered != nil || hoveredHole else { return }
-        hovered = nil
-        hoveredHole = false
+    private func setHover(_ hit: Hit?) {
+        guard hit != nil || hovered != nil || hoveredHole || shownHover != nil else { return }
+        (hovered, hoveredHole) = hoverTarget(hit)
         overlayLayer.setNeedsDisplay()
-        onHover?(nil)
+        var info: HoverInfo?
+        if let hovered {
+            info = hoverInfo(for: hovered)
+        } else if hoveredHole, let displayRoot {
+            info = HoverInfo(title: displayRoot.name, isDirectory: true,
+                             sizeText: Self.sizeText(onDisk: displayRoot.sizeOnDisk,
+                                                     divergence: displayRoot.divergence))
+        }
+        guard info != shownHover else { return }
+        shownHover = info
+        onHover?(info)
+    }
+
+    /// The map can change under a still pointer (wheel zoom, live refresh, a
+    /// deletion), and AppKit only reports pointers that move: look again. Deferred
+    /// because a rebuild runs inside SwiftUI's own update, where the pill's state
+    /// must not be written.
+    private func scheduleHoverRefresh() {
+        guard !hoverRefreshScheduled else { return }
+        hoverRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.hoverRefreshScheduled = false
+            self.setHover(self.hitUnderPointer())
+        }
+    }
+
+    private func hitUnderPointer() -> Hit? {
+        guard let window, window.isKeyWindow, !camAnimating else { return nil }
+        let p = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        return bounds.contains(p) ? hitAt(p) : nil
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -1126,14 +1176,19 @@ final class SunburstNSView: NSView, CALayerDelegate {
     private func hoverInfo(for arc: SunburstWorld.Arc) -> HoverInfo {
         if let file = arc.file {
             return HoverInfo(title: file.name, isDirectory: false,
-                             sizeText: Self.sizeText(onDisk: file.size, divergence: file.divergence))
+                             sizeText: Self.sizeText(onDisk: file.size, divergence: file.divergence),
+                             typeName: mapTypeName(file: file, node: arc.node, isFileBlock: false))
         }
         let node = arc.node
-        let divergence = arc.isFileBlock ? nil : node.divergence
-        return HoverInfo(title: hoverPath(node), isDirectory: node.isDirectory,
-                         sizeText: Self.sizeText(
-                            onDisk: arc.isFileBlock ? node.directFilesPhysical : node.sizeOnDisk,
-                            divergence: divergence),
+        // A files block and a merged tail are parts of the folder, and their size
+        // only that part's.
+        let isPart = arc.isFileBlock || arc.isTail
+        let title = arc.isFileBlock ? "Files in \(hoverPath(node))"
+            : arc.isTail ? "Small items in \(hoverPath(node))" : hoverPath(node)
+        return HoverInfo(title: title, isDirectory: node.isDirectory && !arc.isFileBlock,
+                         sizeText: Self.sizeText(onDisk: arcSize(arc),
+                                                 divergence: isPart ? nil : node.divergence),
+                         typeName: arc.isTail ? nil : mapTypeName(file: nil, node: node, isFileBlock: arc.isFileBlock),
                          verdict: controller?.verdict(for: node))
     }
 
@@ -1166,11 +1221,15 @@ final class SunburstNSView: NSView, CALayerDelegate {
             if let file = arc.file {
                 MapContextMenu.addFileItems(menu, fileName: file.name, node: arc.node, controller: controller)
             } else {
-                MapContextMenu.addDirectoryItems(menu, node: arc.node, controller: controller)
+                MapContextMenu.addDirectoryItems(menu, node: arc.node, controller: controller,
+                                                 standsForFolder: !arc.isFileBlock && !arc.isTail,
+                                                 reportError: { [weak self] in self?.reportError?($0) })
             }
         case .hole:
             if let displayRoot {
-                MapContextMenu.addDirectoryItems(menu, node: displayRoot, controller: controller)
+                MapContextMenu.addDirectoryItems(menu, node: displayRoot, controller: controller,
+                                                 standsForFolder: false,
+                                                 reportError: { [weak self] in self?.reportError?($0) })
             }
         case nil:
             return nil

@@ -102,28 +102,36 @@ PLIST
 #      name "SpaceMatters", type "Code Signing", self-signed.
 #   2) export CODESIGN_ID="SpaceMatters"   (then re-run ./Packaging/bundle.sh)
 SIGN_ID="${CODESIGN_ID:--}"
-# Hardened runtime requires a real Team ID: without one (ad-hoc or self-signed)
-# library validation rejects the embedded Sparkle.framework and dyld kills the
-# app at launch ("different Team IDs" — SPEC-12 §6.1). Developer ID also gets a
-# secure timestamp, which notarization requires.
-RUNTIME_FLAGS=""
+# Hardened runtime, whatever the identity: people grant this app Full Disk
+# Access, and without it any program they run could have its own code loaded
+# into the app (DYLD_INSERT_LIBRARIES) and read what the app may read.
+#
+# One of its checks needs a real Team ID: library validation compares the app's
+# with the embedded Sparkle.framework's, and an ad-hoc or self-signed identity
+# has none, so dyld would kill the app at launch (SPEC-12 §6.1). Those get the
+# entitlement that lifts this check alone. Developer ID passes it, and gets the
+# secure timestamp notarization requires.
+SIGN_FLAGS=(--force --options runtime --sign "$SIGN_ID")
+APP_FLAGS=()
 case "$SIGN_ID" in
-    "Developer ID Application:"*) RUNTIME_FLAGS="--options runtime --timestamp" ;;
+    "Developer ID Application:"*) SIGN_FLAGS+=(--timestamp) ;;
+    *) APP_FLAGS=(--entitlements Packaging/SpaceMatters.entitlements) ;;
 esac
 # Nested code first, outer bundle last — Apple deprecates --deep, and the
 # framework's helpers (Autoupdate, Updater.app) must carry their own signature.
 echo "Signing (identity: ${SIGN_ID})..."
-# shellcheck disable=SC2086  # RUNTIME_FLAGS is deliberately word-split
-for TARGET in \
-    "$FRAMEWORK/Versions/B/Autoupdate" \
-    "$FRAMEWORK/Versions/B/Updater.app" \
-    "$FRAMEWORK" \
-    "$APP"; do
-    if ! codesign --force $RUNTIME_FLAGS --sign "$SIGN_ID" "$TARGET" >/dev/null 2>&1; then
-        echo "error: codesign failed for identity '${SIGN_ID}' on ${TARGET}" >&2
+sign() {
+    local target="${!#}" output
+    if ! output="$(codesign "${SIGN_FLAGS[@]}" "$@" 2>&1)"; then
+        printf "error: codesign failed for identity '%s' on %s\n%s\n" "$SIGN_ID" "$target" "$output" >&2
         exit 1
     fi
-done
+}
+sign "$FRAMEWORK/Versions/B/Autoupdate"
+sign "$FRAMEWORK/Versions/B/Updater.app"
+sign "$FRAMEWORK"
+# The odd expansion is for macOS's bash 3.2, where an empty array is "unbound".
+sign ${APP_FLAGS[@]+"${APP_FLAGS[@]}"} "$APP"
 codesign --verify --strict "$APP" || { echo "error: strict verification failed" >&2; exit 1; }
 
 echo "Done → $PWD/$APP  (signed with: ${SIGN_ID})"

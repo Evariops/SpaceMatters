@@ -90,9 +90,13 @@ enum K8sQueries {
         }
     }
 
-    static func pods(context: String) -> [PodInfo] {
+    static func pods(context: String) -> [PodInfo] { readablePods(context: context) ?? [] }
+
+    /// Nil when the cluster would not list its pods (RBAC, timeout), which says
+    /// nothing about whether any of them mounts a volume.
+    static func readablePods(context: String) -> [PodInfo]? {
         guard let kubectl = VMProbe.locate("kubectl"),
-              let items = jsonItems(kubectl, context, ["get", "pods", "-A", "-o", "json"]) else { return [] }
+              let items = jsonItems(kubectl, context, ["get", "pods", "-A", "-o", "json"]) else { return nil }
         var pods: [PodInfo] = []
         for item in items {
             let meta = item["metadata"] as? [String: Any] ?? [:]
@@ -189,18 +193,22 @@ enum K8sQueries {
         return 0
     }
 
-    /// Parse a Kubernetes resource quantity ("8Gi", "100Mi", "1Ti", "500M") → bytes.
+    /// Parse a Kubernetes resource quantity ("8Gi", "100Mi", "1Ti", "500M") →
+    /// bytes. All of the API's suffixes, down to "m": it is what a computed size
+    /// is written with ("8589934592000m").
     static func parseQuantity(_ value: String?) -> Int64 {
         guard let raw = value?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return 0 }
         let units: [(String, Double)] = [
             ("Ki", 1024), ("Mi", 1_048_576), ("Gi", 1_073_741_824),
             ("Ti", 1_099_511_627_776), ("Pi", 1_125_899_906_842_624),
-            ("k", 1e3), ("K", 1e3), ("M", 1e6), ("G", 1e9), ("T", 1e12), ("P", 1e15),
+            ("Ei", 1_152_921_504_606_846_976),
+            ("k", 1e3), ("K", 1e3), ("M", 1e6), ("G", 1e9), ("T", 1e12), ("P", 1e15), ("E", 1e18),
+            ("m", 1e-3), ("u", 1e-6), ("n", 1e-9),
         ]
         for (suffix, mult) in units where raw.hasSuffix(suffix) {
             let number = Double(raw.dropLast(suffix.count)) ?? 0
-            return Int64(number * mult)
+            return Int64(clamping: (number * mult).rounded())
         }
-        return Int64(Double(raw) ?? 0)
+        return Int64(clamping: Double(raw) ?? 0)
     }
 }

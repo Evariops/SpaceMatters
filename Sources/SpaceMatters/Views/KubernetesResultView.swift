@@ -72,11 +72,14 @@ struct KubernetesResultView: View {
                 ForEach(KubernetesController.Metric.allCases) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented).fixedSize()
-            .disabled(!controller.usageAvailable)
+            // Never locked on "used": without usage data that is an empty map, and
+            // Capacity is the way out of it.
+            .disabled(!controller.usageAvailable && controller.metric == .capacity)
             .help(controller.usageAvailable ? "Size by provisioned capacity or live usage" : "Live usage unavailable")
 
             Button { isDark.toggle() } label: { Image(systemName: isDark ? "sun.max.fill" : "moon.fill") }
                 .buttonStyle(.plain).foregroundStyle(theme.textSecondary)
+                .accessibilityLabel(isDark ? "Switch to light theme" : "Switch to dark theme")
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
         .background(theme.panelBackground)
@@ -105,8 +108,8 @@ struct KubernetesResultView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title.uppercased()).font(.system(size: 9, weight: .bold)).foregroundStyle(theme.textSecondary)
             Text(value).font(.system(size: 17, weight: .semibold).monospacedDigit())
-                .foregroundStyle(warn ? Color(hex: 0xE0915A) : theme.textPrimary)
-            Text(sub).font(.system(size: 10)).foregroundStyle(theme.textSecondary.opacity(0.8))
+                .foregroundStyle(warn ? theme.warning : theme.textPrimary)
+            Text(sub).font(.system(size: 10)).foregroundStyle(theme.textSecondary)
         }
         .frame(width: 160, alignment: .leading).padding(12)
         .background(RoundedRectangle(cornerRadius: 10).fill(theme.windowBackground))
@@ -119,6 +122,7 @@ struct KubernetesResultView: View {
 private struct K8sOutlineView: View {
     @Bindable var controller: KubernetesController
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -140,7 +144,7 @@ private struct K8sOutlineView: View {
                 // Async so any reveal-driven expansion is applied before we scroll.
                 DispatchQueue.main.async {
                     guard let rid = controller.scrollTarget(for: sel) else { return }
-                    withAnimation(.easeInOut(duration: 0.15)) { proxy.scrollTo(rid, anchor: .center) }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { proxy.scrollTo(rid, anchor: .center) }
                 }
             }
         }
@@ -160,7 +164,7 @@ private struct K8sOutlineView: View {
                           onToggle: { controller.toggleNamespace(name) }, onSelect: { controller.selection = .namespace(name) })
         case let .pod(key, name):
             TreeHeaderRow(row: row, isSelected: controller.selection == .pod(key), swatch: nil,
-                          icon: name == "(unattached)" ? "questionmark.circle" : "cube.fill", name: name, barColor: barColor, bold: false,
+                          icon: name.hasPrefix("(") ? "questionmark.circle" : "cube.fill", name: name, barColor: barColor, bold: false,
                           onToggle: { controller.togglePod(key) }, onSelect: { controller.selection = .pod(key) })
         case let .pvc(pvc):
             PVCRow(pvc: pvc, row: row, barColor: barColor, isSelected: controller.selection == .pvc(pvc.id)) {
@@ -193,7 +197,8 @@ private struct RowMetrics: View {
                 Color.clear.frame(width: 13, height: 13)
             }
 
-            Text("\(Format.bytes(used)) / \(Format.bytes(capacity))")
+            // Unknown is not zero: no figure until a node reported one.
+            Text("\(usageFraction == nil ? "—" : Format.bytes(used)) / \(Format.bytes(capacity))")
                 .font(.system(size: 10, weight: .medium).monospacedDigit())
                 .foregroundStyle(theme.textSecondary)
                 .frame(width: 126, alignment: .trailing)
@@ -243,15 +248,33 @@ private struct TreeHeaderRow: View {
     @State private var hovering = false
 
     var body: some View {
+        Button(action: onSelect) { label }
+            .buttonStyle(RowButtonStyle())
+            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            // Beside the row's button rather than inside it: a button nested in
+            // another one is never reached.
+            .overlay(alignment: .leading) {
+                Button(action: onToggle) {
+                    Image(systemName: "chevron.right").rotationEffect(.degrees(row.isExpanded ? 90 : 0))
+                        .font(.system(size: 9, weight: .bold)).foregroundStyle(theme.textSecondary)
+                        .frame(width: 12).frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(RowButtonStyle())
+                .accessibilityLabel(row.isExpanded ? "Collapse \(name)" : "Expand \(name)")
+                .padding(.leading, CGFloat(row.depth) * 14 + 8)
+            }
+            .onHover { hovering = $0 }
+    }
+
+    private var label: some View {
         HStack(spacing: 6) {
-            Image(systemName: "chevron.right").rotationEffect(.degrees(row.isExpanded ? 90 : 0))
-                .font(.system(size: 9, weight: .bold)).foregroundStyle(theme.textSecondary).frame(width: 12)
-                .contentShape(Rectangle()).onTapGesture(perform: onToggle)
+            Color.clear.frame(width: 12, height: 1)   // the chevron's place
             if let swatch { RoundedRectangle(cornerRadius: 2).fill(swatch).frame(width: 9, height: 9) }
             if let icon { Image(systemName: icon).font(.system(size: 10)).foregroundStyle(theme.textSecondary).frame(width: 14) }
             Text(name).font(.system(size: 12, weight: bold ? .semibold : .regular))
                 .foregroundStyle(theme.textPrimary).lineLimit(1).truncationMode(.middle)
-            Text("\(row.count)").font(.system(size: 10).monospacedDigit()).foregroundStyle(theme.textSecondary.opacity(0.7))
+            Text("\(row.count)").font(.system(size: 10).monospacedDigit()).foregroundStyle(theme.textSecondary)
             Spacer(minLength: 8)
             RowMetrics(sizeFraction: row.sizeFraction, barColor: barColor, usageFraction: row.usageFraction,
                        used: row.used, capacity: row.capacity)
@@ -259,8 +282,6 @@ private struct TreeHeaderRow: View {
         .padding(.leading, CGFloat(row.depth) * 14 + 8).padding(.trailing, 10).padding(.vertical, 4)
         .background(isSelected ? theme.rowSelected : (hovering ? theme.rowHover : .clear))
         .contentShape(Rectangle())
-        .onTapGesture(perform: onSelect)
-        .onHover { hovering = $0 }
     }
 }
 
@@ -274,13 +295,25 @@ private struct PVCRow: View {
     @State private var hovering = false
 
     var body: some View {
+        Button(action: onSelect) { label }
+            .buttonStyle(RowButtonStyle())
+            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            .onHover { hovering = $0 }
+            .contextMenu {
+                Button { copy(pvc.id) } label: { Label("Copy namespace/name", systemImage: "doc.on.doc") }
+                if let pv = pvc.volumeName { Button { copy(pv) } label: { Label("Copy PV name", systemImage: "doc.on.doc") } }
+            }
+    }
+
+    private var label: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 Text(pvc.name).font(.system(size: 12)).foregroundStyle(theme.textPrimary).lineLimit(1).truncationMode(.middle)
-                Text(pvc.storageClass).font(.system(size: 9)).foregroundStyle(theme.textSecondary.opacity(0.6)).lineLimit(1)
+                Text(pvc.storageClass).font(.system(size: 9)).foregroundStyle(theme.textSecondary).lineLimit(1)
                 Spacer(minLength: 6)
-                badge(pvc.accessShort, color: theme.accent)
-                if pvc.phase != "Bound" { badge(pvc.phase, color: Color(hex: 0xE0915A)) }
+                // On the selection's blue, a coloured badge sinks: plain text there.
+                badge(pvc.accessShort, color: isSelected ? theme.textPrimary : theme.accent)
+                if pvc.phase != "Bound" { badge(pvc.phase, color: isSelected ? theme.textPrimary : theme.warning) }
             }
             HStack {
                 Spacer(minLength: 0)
@@ -291,17 +324,11 @@ private struct PVCRow: View {
         .padding(.leading, CGFloat(row.depth) * 14 + 8).padding(.trailing, 10).padding(.vertical, 5)
         .background(isSelected ? theme.rowSelected : (hovering ? theme.rowHover : .clear))
         .contentShape(Rectangle())
-        .onTapGesture(perform: onSelect)
-        .onHover { hovering = $0 }
-        .contextMenu {
-            Button { copy(pvc.id) } label: { Label("Copy namespace/name", systemImage: "doc.on.doc") }
-            if let pv = pvc.volumeName { Button { copy(pv) } label: { Label("Copy PV name", systemImage: "doc.on.doc") } }
-        }
     }
 
     private func badge(_ text: String, color: Color) -> some View {
         Text(text).font(.system(size: 8, weight: .bold)).foregroundStyle(color)
-            .padding(.horizontal, 4).padding(.vertical, 1).background(Capsule().fill(color.opacity(0.16)))
+            .padding(.horizontal, 4).padding(.vertical, 1).background(Capsule().fill(theme.badgeFill(color)))
     }
     private func copy(_ s: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string) }
 }
@@ -352,7 +379,20 @@ private struct K8sTreemap: View {
                     }
                 }
             }
+            .overlay {
+                if tiles.isEmpty {
+                    Text(controller.metric == .used
+                         ? "No usage reported yet. Switch to Capacity to see every volume."
+                         : "No volume has a size to show.")
+                        .font(.system(size: 12)).foregroundStyle(theme.textSecondary)
+                        .multilineTextAlignment(.center).padding()
+                }
+            }
             .contentShape(Rectangle())
+            // One element for the whole drawing: the outline beside it has every
+            // volume, by name and with its figures.
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Volume map, \(tiles.count) volumes sized by \(controller.metric.label)")
             .onContinuousHover { phase in
                 if case .active(let pt) = phase { hovered = tiles.last(where: { $0.rect.contains(pt) })?.pvc } else { hovered = nil }
             }

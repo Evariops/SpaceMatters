@@ -1,7 +1,7 @@
 # SPEC-04 — FSEvents: from snapshot to live dashboard
 
 > **Findings**: S3 (product differentiator), J5.2 (stale data with no indicator), J4.5 ("Put Back" invisible), D1 (deletion TOCTOU). **Depends on SPEC-02** (reuses `invalidate(subtree:)`).
-> **Status**: ✅ **IMPLEMENTED & LIVE-VERIFIED** (banner + timestamp captured in the app).
+> **Status**: ✅ **IMPLEMENTED**, then partly **superseded by [SPEC-11](SPEC-11-incremental-refresh.md)**: the watcher and the scan age remain, but changes are applied on their own, so the banner and its Refresh button described below are gone.
 
 ## 0. Implementation result
 

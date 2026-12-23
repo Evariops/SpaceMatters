@@ -58,7 +58,9 @@ private struct ReconciliationPanel: View {
 
                 VStack(spacing: 6) {
                     row("Scanned", r.scanned, of: r.volumeUsed, color: theme.accent)
-                    row("Trash", r.trash, of: r.volumeUsed, color: theme.color(forHashable: ".trash"))
+                    // A part of the line above, not one more: the scan reads the
+                    // Trash like any other folder.
+                    row("  of which Trash", r.trash, of: r.volumeUsed, color: theme.color(forHashable: ".trash"))
                     row(r.snapshotCount > 0 ? "Purgeable (\(r.snapshotCount) snapshot\(r.snapshotCount == 1 ? "" : "s"))" : "Purgeable",
                         r.purgeable, of: r.volumeUsed, color: theme.color(forHashable: ".purge"))
                     row("Unaccounted", r.unaccounted, of: r.volumeUsed, color: theme.textSecondary)

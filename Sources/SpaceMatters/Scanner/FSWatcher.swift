@@ -12,6 +12,10 @@ struct FSChange {
     let flags: FSEventStreamEventFlags
 
     var mustScanSubDirs: Bool { flags & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs) != 0 }
+    /// Not a change: the marker FSEvents sends once everything that happened
+    /// between the stream's starting point and now has been delivered. Its path
+    /// means nothing.
+    var historyDone: Bool { flags & FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone) != 0 }
     var rootChanged: Bool { flags & FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged) != 0 }
 }
 
@@ -24,12 +28,21 @@ final class FSWatcher {
     private var stream: FSEventStreamRef?
     private let queue = DispatchQueue(label: "com.spacematters.fswatcher", qos: .utility)
     private let paths: [String]
+    private let since: FSEventStreamEventId
     private let latency: CFTimeInterval
     private let handler: ([FSChange]) -> Void
 
+    /// The system's position in the event history right now — hand it to a
+    /// later `init(since:)` to be told everything that changed in between.
+    static func currentEventID() -> FSEventStreamEventId { FSEventsGetCurrentEventId() }
+
     /// `handler` is invoked on the private queue with the batch of changes.
-    init(paths: [String], latency: CFTimeInterval = 1.0, handler: @escaping ([FSChange]) -> Void) {
+    /// Starting in the past (`since`) first replays what happened from there,
+    /// through the same handler, then sends one `historyDone` marker.
+    init(paths: [String], since: FSEventStreamEventId = FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+         latency: CFTimeInterval = 1.0, handler: @escaping ([FSChange]) -> Void) {
         self.paths = paths
+        self.since = since
         self.latency = latency
         self.handler = handler
     }
@@ -64,7 +77,7 @@ final class FSWatcher {
             fsWatcherCallback,
             &ctx,
             paths as CFArray,
-            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            since,
             latency,
             flags
         ) else { return }

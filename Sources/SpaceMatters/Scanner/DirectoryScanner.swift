@@ -35,9 +35,9 @@ final class DirectoryScanner: ScanBackend {
     /// prompts and double-counting.
     private let skipPaths: Set<String>
 
-    /// The scan's own starting points. A mounted volume is only descended into
-    /// when it's one of these (the user asked for it); otherwise crossing a mount
-    /// is suppressed to keep totals on a single filesystem.
+    /// The scan's own starting points. Each is walked from its own node, so none
+    /// is entered again on the way down from another — `/Volumes/Backup` picked
+    /// along with `/` would otherwise be counted twice.
     private let seedPaths: Set<String>
 
     private let workerCount: Int
@@ -171,6 +171,30 @@ final class DirectoryScanner: ScanBackend {
         extLock.unlock()
     }
 
+    /// Bring every entry up to at least what `floor` holds: the most a re-read
+    /// subtree can teach the table when what it held *before* isn't known.
+    /// Extensions that appeared show up; what disappeared can't be told from
+    /// what sits elsewhere in the scan, and stays (the caller says so).
+    func raiseExtensions(toAtLeast floor: [ExtKey: ExtStat]) {
+        extLock.lock()
+        for (key, low) in floor {
+            var s = extStats[key] ?? ExtStat()
+            s.logical = max(s.logical, low.logical)
+            s.physical = max(s.physical, low.physical)
+            s.count = max(s.count, low.count)
+            extStats[key] = s
+        }
+        extLock.unlock()
+    }
+
+    /// Exact mode: the scan met files with several names, so its totals depend
+    /// on which name was read first — and stop being exact as soon as part of
+    /// the tree is re-read or removed on its own.
+    var sawHardlinks: Bool {
+        linkLock.lock(); defer { linkLock.unlock() }
+        return !seenInodes.isEmpty
+    }
+
     /// Snapshot of the top `limit` extensions by on-disk size, materialised as rows.
     func snapshotExtensions(limit: Int) -> [ExtRow] {
         extLock.lock()
@@ -204,8 +228,19 @@ final class DirectoryScanner: ScanBackend {
     /// exactly the way the scan does (same `ExtKey`, same alloc/logical sizes),
     /// staying on the volume (mount points are not crossed — mirrors the scan).
     /// Runs off the main thread; used to correct `extStats` after a deletion (A6).
-    static func subtreeExtensions(path: String) -> [ExtKey: ExtStat] {
+    /// `hardlinkAware` (exact mode) also reports whether any file in there has
+    /// another name — somewhere the deletion doesn't reach, possibly.
+    static func subtreeExtensions(
+        path: String, hardlinkAware: Bool = false
+    ) -> (table: [ExtKey: ExtStat], sawHardlinks: Bool) {
+        DatalessPolicy.withoutDownloading { walkExtensions(path: path, hardlinkAware: hardlinkAware) }
+    }
+
+    private static func walkExtensions(
+        path: String, hardlinkAware: Bool
+    ) -> (table: [ExtKey: ExtStat], sawHardlinks: Bool) {
         var out: [ExtKey: ExtStat] = [:]
+        var sawHardlinks = false
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.bufferSize, alignment: 16)
         defer { buffer.deallocate() }
 
@@ -214,7 +249,8 @@ final class DirectoryScanner: ScanBackend {
             let fd = open(dir, O_RDONLY | O_DIRECTORY)
             guard fd >= 0 else { continue }
             let prefix = dir == "/" ? "/" : dir + "/"
-            _ = enumerateDirectory(fd: fd, buffer: buffer, bufferSize: Self.bufferSize) { entry in
+            _ = enumerateDirectory(fd: fd, buffer: buffer, bufferSize: Self.bufferSize,
+                                   hardlinkAware: hardlinkAware) { entry in
                 if entry.isDirectory {
                     if entry.isMountPoint { return } // stay on volume, like the scan
                     let name = String(
@@ -225,16 +261,18 @@ final class DirectoryScanner: ScanBackend {
                 } else {
                     let key = ExtKey(name: entry.name, length: entry.nameLength)
                     out[key, default: ExtStat()].add(logical: entry.logicalSize, physical: entry.physicalSize)
+                    if entry.linkCount > 1 { sawHardlinks = true }
                 }
             }
             close(fd)
         }
-        return out
+        return (out, sawHardlinks)
     }
 
     // MARK: Worker
 
     private func workerLoop() {
+        DatalessPolicy.neverDownloadOnThisThread()
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.bufferSize, alignment: 16)
         defer { buffer.deallocate() }
         // Signal exit on every return path so `waitUntilFinished`/`isDrained`
@@ -284,8 +322,10 @@ final class DirectoryScanner: ScanBackend {
     private func process(_ item: WorkItem, buffer: UnsafeMutableRawPointer) -> [WorkItem] {
         let fd = open(item.path, O_RDONLY | O_DIRECTORY)
         if fd < 0 {
-            errorCount.wrappingAdd(1, ordering: .relaxed)
-            item.node.markUnreadable()
+            if !DatalessPolicy.isPlaceholder(errno) {
+                errorCount.wrappingAdd(1, ordering: .relaxed)
+                item.node.markUnreadable()
+            }
             item.node.finishScan(children: [], filesLogical: 0, filesPhysical: 0, fileCount: 0)
             dirCount.wrappingAdd(1, ordering: .relaxed)
             return []
@@ -314,8 +354,9 @@ final class DirectoryScanner: ScanBackend {
                 let childPath = pathPrefix + name
                 if skipPaths.contains(childPath) { return } // network mount / Data firmlink
                 // Stay on one volume: don't descend into a mounted filesystem
-                // (swap, Preboot, external disks, DMGs) unless the user seeded it.
-                if entry.isMountPoint && !seedPaths.contains(childPath) { return }
+                // (swap, Preboot, external disks, DMGs). One the user picked is
+                // a seed, scanned under its own node.
+                if entry.isMountPoint || seedPaths.contains(childPath) { return }
                 let child = FSNode(name: name, parent: item.node, isDirectory: true)
                 childNodes.append(child)
                 childItems.append(WorkItem(path: childPath, node: child))

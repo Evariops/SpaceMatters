@@ -5,17 +5,22 @@ name: Release
 # SpaceMatters-<version>.zip (Sparkle update), refreshes the cumulative
 # appcast.xml, and attaches everything to the release (SPEC-07 + SPEC-12).
 #
+# The release stays marked as a pre-release until its files are attached: the
+# app reads its update feed from releases/latest, which must keep pointing at
+# the previous version meanwhile — and for good if the tests or the build fail.
+#
 # Signing is tiered (SPEC-12 §3.7):
 #   - MACOS_CERT_P12 may hold a *self-signed* "SpaceMatters" cert (piste A:
 #     stable identity → FDA persists across updates; Gatekeeper still warns
 #     on first install) or a "Developer ID Application" cert (piste B).
-#   - Hardened runtime + timestamp are applied by bundle.sh only for
-#     Developer ID (no Team ID → library validation would kill the app).
+#   - bundle.sh applies the hardened runtime in every case; without a Team ID
+#     it lifts library validation, which would refuse the Sparkle framework.
 #   - Notarization/stapling only run with the APPLE_* secrets (piste B).
 #   - With no cert at all, the build falls back to ad-hoc and the step
 #     summary says so.
 #
-# Repository secrets:
+# Secrets (repository, or better the "release" environment, where an approval
+# can be required before they are handed out):
 #   SPARKLE_ED_PRIVATE_KEY        EdDSA seed signing Sparkle updates (required
 #                                 for the appcast; independent of Apple)
 #   MACOS_CERT_P12                base64 of the signing cert .p12 (see above)
@@ -35,9 +40,47 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 
 jobs:
+  hold:
+    name: Keep the previous release current
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # mark the release as a pre-release
+    steps:
+      - name: Mark as a pre-release until the files are attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }} # no checkout in this job
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: gh release edit "$TAG_NAME" --prerelease
+
+  # The tag can point at any commit, and publishing does not wait for CI.
+  test:
+    name: Test the tag
+    needs: hold
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: read # checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app
+
+      - name: Test
+        run: swift test
+
+      - name: Test (release configuration)
+        run: swift test -c release -Xswiftc -enable-testing
+
   dmg:
     name: Build & attach DMG
+    needs: test
     runs-on: macos-15
+    environment: release
     timeout-minutes: 30
     permissions:
       contents: write # upload the DMG to the release
@@ -51,8 +94,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 0 # CFBundleVersion = commit count (bundle.sh)
 
-      - name: Select latest Xcode
-        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -n 1)/Contents/Developer"
+      # Same version as ci.yml: ship what was tested.
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app
 
       - name: Import Developer ID certificate
         if: env.HAS_SIGNING == 'true'
@@ -73,7 +117,7 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
           # No -v: a self-signed cert (piste A) shows as CSSMERR_TP_NOT_TRUSTED
           # and the -v filter would hide it, although codesign signs fine with
-          # it (SPEC-12 §3.7). bundle.sh keys hardened runtime off the name.
+          # it (SPEC-12 §3.7). bundle.sh keys its signing options off the name.
           IDENTITY="$(security find-identity -p codesigning "$KEYCHAIN" \
             | sed -n 's/.*[0-9A-F]\{40\} "\(.*\)".*/\1/p' | head -n 1)"
           [ -n "$IDENTITY" ] || { echo "error: no code signing identity in the imported .p12" >&2; exit 1; }
@@ -83,10 +127,9 @@ jobs:
         run: VERSION="${TAG_NAME#v}" ./Packaging/bundle.sh release
 
       # bundle.sh signs everything inner→outer (Sparkle helpers, framework,
-      # app) with $CODESIGN_ID; this step only re-checks the result.
-      - name: Verify signature
-        if: env.HAS_SIGNING == 'true'
-        run: codesign --verify --strict --verbose=2 SpaceMatters.app
+      # app) with $CODESIGN_ID; this step checks the result and launches it.
+      - name: Verify signature & launch
+        run: ./Packaging/smoke-test.sh
 
       - name: Build update archive (Sparkle)
         run: |
@@ -145,6 +188,13 @@ jobs:
         run: |
           gh release upload "$TAG_NAME" \
             "$DMG" "$DMG.sha256" "$ZIP" "$ZIP.sha256" appcast.xml --clobber
+
+      # Undo the hold, unless it was published as a pre-release on purpose.
+      - name: Make it the current release
+        if: github.event.release.prerelease == false
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$TAG_NAME" --prerelease=false --latest
 
       - name: Summary
         run: |

@@ -57,7 +57,7 @@ private struct AssistantPanel: View {
         /// Skill installed and the server registered. `skillOutdated` still
         /// matters here: the wiring is right, the guidance behind it is not.
         case ready(skillOutdated: Bool)
-        case notSetUp(skillInstalled: Bool, cliFound: Bool)
+        case notSetUp(cliFound: Bool)
     }
 
     var body: some View {
@@ -131,13 +131,22 @@ private struct AssistantPanel: View {
                 // the answers, it makes them confidently wrong about the exact
                 // things a newer version was written to correct.
                 if skillOutdated {
-                    Text("The installed skill is older than this version of SpaceMatters — a "
-                         + "session will be reading guidance this build has already corrected.")
+                    Text(plan?.skillIsForeign == true
+                         ? "Another skill is installed under the name “space”, so sessions are not "
+                         + "reading SpaceMatters' guidance."
+                         : "The installed skill differs from the one in this version of SpaceMatters — "
+                         + "a session will be reading guidance this build has already corrected.")
                         .font(.system(size: 11))
-                        .foregroundStyle(Color(hex: 0xE0915A))
+                        .foregroundStyle(theme.warning)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button("Update skill") { Task { await install() } }
+                    if let plan { writtenPaths(plan, registers: false) }
+                    HStack(spacing: 8) {
+                        Button(plan?.skillIsForeign == true ? "Replace skill" : "Update skill") {
+                            Task { await install() }
+                        }
                         .disabled(busy || plan == nil)
+                        if busy { ProgressView().controlSize(.small) }
+                    }
                 }
 
                 // "It's connected" is a status, not an action. The three steps
@@ -176,7 +185,7 @@ private struct AssistantPanel: View {
                 }
             }
 
-        case .notSetUp(let skillInstalled, let cliFound):
+        case .notSetUp(let cliFound):
             VStack(alignment: .leading, spacing: 6) {
                 Text("Connect Claude Code")
                     .font(.system(size: 12, weight: .medium))
@@ -187,18 +196,7 @@ private struct AssistantPanel: View {
                     .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if let plan {
-                    // Exactly what the button writes, before it writes it.
-                    VStack(alignment: .leading, spacing: 2) {
-                        if !skillInstalled { Text("writes  \(plan.skillDestination.path)") }
-                        Text("runs  \(plan.registerCommand)")
-                    }
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(theme.textSecondary)
-                    .lineLimit(3)
-                    .truncationMode(.middle)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
+                if let plan { writtenPaths(plan, registers: cliFound) }
 
                 HStack(spacing: 8) {
                     Button(cliFound ? "Set up" : "Install skill") {
@@ -218,6 +216,22 @@ private struct AssistantPanel: View {
         }
     }
 
+    /// Exactly what the button does, before it does it.
+    private func writtenPaths(_ plan: ClaudeIntegration.Plan, registers: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if plan.writesSkill {
+                Text("\(plan.skillAlreadyInstalled ? "replaces" : "writes")  \(plan.skillDestination.path)")
+                if plan.skillAlreadyInstalled { Text("the copy it replaces goes to the Trash") }
+            }
+            if registers { Text("runs  \(plan.registerCommand)") }
+        }
+        .font(.system(size: 10, design: .monospaced))
+        .foregroundStyle(theme.textSecondary)
+        .lineLimit(3)
+        .truncationMode(.middle)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
     // MARK: Status
 
     private func refresh() async {
@@ -230,19 +244,24 @@ private struct AssistantPanel: View {
         }.value
         status = (registered && plan.skillAlreadyInstalled)
             ? .ready(skillOutdated: plan.skillOutdated)
-            : .notSetUp(skillInstalled: plan.skillAlreadyInstalled, cliFound: plan.cliPath != nil)
+            : .notSetUp(cliFound: plan.cliPath != nil)
     }
 
     private func install() async {
         guard let plan else { return }
         busy = true
         defer { busy = false }
-        switch ClaudeIntegration.apply(plan) {
-        case .done(let registered):
-            message = registered
-                ? "Registered. A session that is already open won't see it — start a new one, "
-                  + "or run /mcp there and reconnect."
-                : "Skill installed. Copy the command above and run it to register the server."
+        // Off the main actor: this waits for the `claude` CLI.
+        let outcome = await Task.detached(priority: .userInitiated) { ClaudeIntegration.apply(plan) }.value
+        switch outcome {
+        case .done(.added):
+            message = "Registered. A session that is already open won't see it — start a new one, "
+                + "or run /mcp there and reconnect."
+        case .done(.alreadyThere):
+            message = "Skill up to date. A session that is already open keeps the copy it started "
+                + "with — start a new one."
+        case .done(.leftToUser):
+            message = "Skill installed. Copy the command above and run it to register the server."
         case .failed(let text):
             message = text
         }

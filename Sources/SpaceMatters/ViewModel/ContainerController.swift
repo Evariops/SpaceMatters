@@ -147,7 +147,12 @@ final class ContainerController {
     /// fraction of the reclaimable figure shown on the card.
     func pruneImages() { run("Reclaim unused images", ["image", "prune", "-a", "-f"]) }
     func pruneContainers() { run("Reclaim stopped containers", ["container", "prune", "-f"]) }
-    func pruneVolumes() { run("Reclaim unused volumes", ["volume", "prune", "-f"]) }
+    /// Docker's `volume prune` spares named volumes unless told `--all`, which
+    /// would leave the card's reclaimable figure where it was. Podman's has no
+    /// such distinction, and no such flag.
+    func pruneVolumes() {
+        run("Reclaim unused volumes", ["volume", "prune"] + (engine?.kind == .docker ? ["--all"] : []) + ["-f"])
+    }
     func removeContainer(_ container: CContainer) { run("Remove container", ["rm", "-f", container.id]) }
 
     /// Return the guest's free blocks to the host, shrinking the machine's
@@ -184,7 +189,11 @@ final class ContainerController {
             guard id == loadID else { return }
             runningAction = nil
             if result.ok {
-                let after = ContainerQueries.machineDisk(engine)
+                // Off the main actor: this asks the podman CLI again.
+                let after = await Task.detached(priority: .userInitiated) {
+                    ContainerQueries.machineDisk(engine)
+                }.value
+                guard id == loadID else { return }
                 lastTrimFreed = max(0, before - (after?.onDisk ?? before))
             } else {
                 actionError = "Reclaim host disk failed: \(result.diagnostic)"

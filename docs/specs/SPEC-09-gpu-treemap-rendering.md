@@ -3,7 +3,7 @@
 > **Findings**: **perf-resize** workstream (continuation of PR #17 "solution C"). Profiling: after removing the SwiftUI tax (`NSHostingView.layout` 5373→101, `dispatchActions` 3395→1), the cost shifted onto the **CPU rasterization** of the tiles — `CGContextFillRect` ≈ 7482 samples during a drag, on the `NSEventThread`. On a pathological tree (`.build/ModuleCache`, thousands of tiny tiles) the per-tile fill remains the floor.
 > **Architecture decision (enacted)**: the rendering engine is **3D-native from the start** — real 3D geometry, camera, MVP matrices, depth buffer. The current display is its **top-down orthographic projection**: flat tiles (height = 0) viewed straight-on → **strict iso-visual** with the current 2D visualization. An ortho projection of flat tiles **preserves proportions exactly** (no vanishing lines), so today's 2D is mathematically identical. **Switching to 3D** (later, §9) = changing the **camera** (perspective + orbit) and giving a **height** to the tiles — **no rewrite**, the pipeline is already 3D.
 > **Product constraint**: **we keep the current 2D tiles.** The 3D stays **deferred (+3–6 months)** on the product side.
-> **Status**: 📋 **PROPOSED** — to be planned. The seam (NSView separating layout/interaction from `draw()`) is already in place (PR #17), which makes the Metal renderer a **local replacement** of the tile drawing only.
+> **Status**: ✅ **IMPLEMENTED** (PR #18; the Core Graphics fallback went away in PR #24). The 3D view of §9 remains deferred.
 
 ## 1. Objective
 

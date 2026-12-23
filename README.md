@@ -8,7 +8,7 @@ A space usage visualizer for Disks, VMs, Kubernetes and even ssh. It scans fast,
 
 ## What it does
 
-Pick a disk, a cluster, a VM, and SpaceMatters maps everything inside it as a squarified treemap, next to a sortable directory outline and a breakdown by file type. The view fills in live during the scan instead of appearing at the end. Toggle between on-disk and logical sizes, and rescan just what changed when the disk moves under you.
+Pick a disk, a cluster, a VM, and SpaceMatters maps everything inside it as a squarified treemap, next to a sortable directory outline and a breakdown by file type. The view fills in live during the scan instead of appearing at the end, and keeps up afterwards: what changes on the disk is rescanned on its own. Sizes are what files occupy on the disk; when a file claims far more than it occupies, as VM images do, both figures are shown.
 
 ## Beyond the local disk
 
@@ -16,8 +16,9 @@ The home screen lists everything worth analyzing, not just volumes.
 
 ![Home screen: internal disk, Low-Hanging Fruits safe cleanup, Podman virtual machines and Kubernetes contexts](docs/screenshots/home.webp)
 
-- **Low-Hanging Fruits** — a safe one-click cleanup pass over the usual suspects: Trash, `DerivedData`, npm and NuGet caches, stale files in `/tmp` and `$TMPDIR`, and friends. Caches come back on demand; the few rows that don't (Trash, temporary leftovers, orphaned editor state) are marked and never swept up by Select all.
+- **Low-Hanging Fruits** — a cleanup pass over the usual suspects: Trash, `DerivedData`, npm and NuGet caches, stale files in `/tmp` and `$TMPDIR`, and friends. Caches come back on demand. The rows that may not (Trash, temporary leftovers, orphaned editor state, the Maven repository, which can hold JARs installed by hand) are marked "not only a cache" and never swept up by Select all. What makes a folder eligible is checked again right before it is removed ([the rules](docs/specs/SPEC-16-what-may-be-deleted.md)).
 - **Virtual machines** — Podman machines, scanned from inside the VM.
+- **Containers** — images, layers, containers and volumes of Podman or Docker, with what each one really frees, and a prune that says how much it is about to take.
 - **Kubernetes** — pick a kube context and see every PVC by namespace, provisioned capacity against actual usage, as the same treemap.
 
 ![Kubernetes view: 26 PVCs across 8 namespaces, capacity vs. used, with a per-PVC treemap](docs/screenshots/kubernetes-pvcs.webp)
@@ -32,7 +33,7 @@ Sizes are atomic counters propagated up the ancestor chain as each directory com
 
 ## Asking an LLM about your disk
 
-Two ways, both local — nothing is uploaded, and SpaceMatters still makes no network request beyond its update feed.
+Two ways. SpaceMatters itself sends nothing anywhere in either: it writes to your clipboard, or answers a program on this Mac. **Your assistant does**: folder names, sizes and dates it reads this way become part of the conversation, and go to whoever runs the model.
 
 **Copy a briefing.** `⌘⇧C` puts a compact digest of the current view on the clipboard: totals, file types, and a tree budgeted to a few thousand tokens. Detail follows size rather than depth, single-child chains collapse, small siblings roll up, and folders carry what a size alone can't say — `cold:8mo` when nothing inside has been written since, `sparse`, or `cache:npm` when it's a location the app can safely empty itself. Paste it into any assistant.
 
@@ -59,13 +60,15 @@ No window to open — over `ssh`, or just faster than launching an app — the w
 /Applications/SpaceMatters.app/Contents/MacOS/SpaceMatters --tui ~      # straight to a folder
 ```
 
-With no path it opens the same menu the window's home screen shows: mounted disks, any path you type, Low-Hanging Fruits, Podman machines, the container engine, your `kubectl` contexts. Inside a scan it is the outline, filling in live: size, share, file count and last write per folder *and* per file, `s` to re-rank, `t` for file types, `i` for what a row actually is.
+With no path it opens the menu the window's home screen shows, minus SSH hosts: mounted disks, any path you type, Low-Hanging Fruits, Podman machines, the container engine, your `kubectl` contexts. Inside a scan it is the outline, filling in live: size, share, file count and last write per folder *and* per file, `s` to re-rank, `t` for file types, `i` for what a row actually is.
 
 `/` finds folders by name across the scan ("19 `node_modules`, 6.7 GiB between them"), `T` ranks the largest, `A` the ones nobody has written to in six months — the questions the MCP tools answer, without an assistant. `c` copies the briefing. `m` opens the action menu, which doubles as the key legend, and `?` shows the rest.
 
-**It deletes too.** `d` moves the selected row to the Trash, `D` deletes it for good, and the Low-Hanging Fruits screen empties the caches you tick — through the very same controllers and fences as the window, with a confirmation that names the size and the full path first, and every deletion recorded in `cleanup.jsonl`. Nothing is removed mid-scan, nothing on a VM or SSH scan, and permanent deletion will not take `⏎` for an answer. A confirmation only takes a key pressed after it is on screen: a paste, or keys typed ahead, cannot answer it.
+**It deletes too.** `d` moves the selected row to the Trash, `D` deletes it for good, and the Low-Hanging Fruits screen empties the caches you tick — through the very same controllers and fences as the window, with a confirmation that names the size and the full path first, or for a cleanup every location it will empty, and every deletion recorded in `cleanup.jsonl`. If the terminal is too small to show the whole question, it is not asked. Nothing is removed mid-scan, nothing on a VM or SSH scan, and permanent deletion will not take `⏎` for an answer. A confirmation only takes a key pressed after it is on screen: a paste, or keys typed ahead, cannot answer it.
 
-No curses, no TUI framework: plain terminal sequences, same binary, no extra dependency. Ctrl-Z and `fg` work, the terminal comes back cooked whatever kills the process, and `SPACEMATTERS_TUI_ASCII=1` swaps the box drawing and bars for ASCII if your terminal draws ambiguous-width characters wide.
+No curses, no TUI framework: plain terminal sequences, same binary, no extra dependency. Ctrl-Z and `fg` work from a shell with job control, the terminal comes back cooked whatever kills the process short of `kill -9`, and `SPACEMATTERS_TUI_ASCII=1` swaps the box drawing and bars for ASCII if your terminal draws ambiguous-width characters wide.
+
+For scripts, `--scan`, `--briefing`, `--volumes`, `--containers`, `--k8s` and `--vm-scan` print and exit; `--help` lists them. They exit 1 when something could not be read, and 2 on a mistyped flag.
 
 ## Download
 
@@ -81,18 +84,20 @@ xattr -d com.apple.quarantine /Applications/SpaceMatters.app
 
 SpaceMatters updates itself in place via [Sparkle](https://sparkle-project.org) — that first-launch dance never comes back: updates are verified by a signature pinned inside the app and released from quarantine by the updater, and the Full Disk Access grant survives them.
 
-Nothing runs before you opt in. On the second launch the app asks whether it may check for updates automatically; decline and it never checks on its own. "Check for Updates…" in the app menu works on demand either way. The only network request the app ever makes is fetching the update feed and archive from this repository's Releases — no telemetry, nothing is sent.
+Nothing runs before you opt in. On the second launch the app asks whether it may check for updates automatically; decline and it never checks on its own. "Check for Updates…" in the app menu works on demand either way. Fetching the update feed and archive from this repository's Releases is the only request the app makes on its own account — no telemetry, nothing is sent. The tools it runs for you do use the network, when you open a view that needs them: `ssh` to the host you typed, `kubectl` to the cluster you picked, `podman` or `docker` to their engine.
 
 ## Good to know
 
 - This project is vibe-coded.
 - Feedbacks are welcome ;)
-- The physical total matches `du -skx` in testing. The scan stays on the volume you picked and does not cross into mounted filesystems (swap, Preboot, external disks, DMGs), like `du -x`.
+- The scan stays on the volume you picked and does not cross into mounted filesystems (swap, Preboot, external disks, DMGs), like `du -x`.
 - Symlinks are counted by their own size and never followed, so no cycles.
-- Files with hard links are counted once per link, as WinDirStat does.
+- Files with hard links are counted once per link by default, as WinDirStat and `du -l` do. Switch the toolbar to **Exact** to count them once: that total matches `du -skx` in testing.
 - Scanning system locations may require granting access. Entries that cannot be read are skipped and reported as a skipped count.
-- The treemap works at directory granularity, files aggregate into their folder. This is a deliberate memory tradeoff, and finer per file detail may come later.
+- Memory holds folders, not files: the files of a folder are read when you zoom in on it, and drawn as one block until then.
 
 ## Requirements
 
-macOS 15 or later, with a Swift 6 toolchain (Xcode 16 or later).
+macOS 15 or later. The released app is built for Apple Silicon only.
+
+To build it yourself: a Swift 6 toolchain (Xcode 16 or later), then `./Packaging/bundle.sh`.

@@ -44,15 +44,7 @@ enum TUI {
             return fail("--tui needs a terminal that understands VT sequences (TERM is "
                         + (term.isEmpty ? "unset" : "\"\(term)\"") + ") — use --scan or --briefing", 2)
         }
-        if let path {
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else {
-                return fail("path does not exist: \(path)", 1)
-            }
-            // A file would be scanned as a folder that cannot be opened, and
-            // reported as needing Full Disk Access: wrong cause, wrong advice.
-            guard isDirectory.boolValue else { return fail("not a folder: \(path)", 1) }
-        }
+        if let path, let problem = HeadlessScan.problem(withRoot: path) { return fail(problem, 1) }
 
         // Built here, on the main thread, before the run loop starts: the
         // controllers are main-actor-isolated and the frame loop only ever
@@ -64,11 +56,13 @@ enum TUI {
             return app
         }
 
+        Terminal.useSignalStack()
         guard Terminal.enter() else {
             return fail("could not put the terminal in raw mode", 1)
         }
 
         let loop = Thread {
+            Terminal.useSignalStack() // one per thread
             let code = frames(app: app)
             // The run loop never returns, so the frame loop is what ends the
             // process — after giving the terminal back.
@@ -112,14 +106,11 @@ enum TUI {
             }
 
             let frame = app.render(width: size.width, height: size.height)
-            if Terminal.draw(frame, over: lastFrame, width: size.width, cursorRow: app.cursorRow) {
-                lastFrame = frame
-            } else {
-                // A write was lost: do not record a frame that is not on
-                // screen, or the diff would skip those lines forever.
-                lastFrame = []
-            }
-            if flushAfterDraw {
+            let drawn = Terminal.draw(frame, over: lastFrame, width: size.width, cursorRow: app.cursorRow)
+            // A write was lost: do not record a frame that is not on screen, or
+            // the diff would skip those lines forever.
+            lastFrame = drawn ? frame : []
+            if flushAfterDraw, drawn {
                 // The question is on screen now. Whatever was typed or pasted
                 // before it was cannot answer it.
                 Terminal.discardInput()
@@ -129,9 +120,11 @@ enum TUI {
             // `nil` means input is gone (the terminal was closed): stop rather
             // than spin on a descriptor that reads as ready forever.
             guard let keys = Terminal.readKeys(timeout: tick(for: app.status)) else { return 1 }
+            // A question that did not reach the screen has no answer yet.
+            if !drawn, app.isConfirming { continue }
             switch app.apply(batch: keys) {
             case .quit: return 0
-            case .suspend: Terminal.suspend()
+            case .suspend: if !Terminal.suspend() { app.cannotSuspend() }
             case .awaitAnswer: flushAfterDraw = true
             case .keepGoing: break
             }

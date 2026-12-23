@@ -100,7 +100,7 @@ private struct ErrorBanner: View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 14))
-                .foregroundStyle(Color(hex: 0xD29922))
+                .foregroundStyle(theme.warning)
             Text(message)
                 .font(.system(size: 11))
                 .foregroundStyle(theme.textPrimary)
@@ -110,7 +110,7 @@ private struct ErrorBanner: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Color(hex: 0xD29922).opacity(0.12))
+        .background(theme.badgeFill(theme.warning))
     }
 }
 
@@ -226,6 +226,8 @@ private struct TreemapPane: View {
     /// Persisted map projection. Both modes draw the same scan through the same
     /// controller (tree, zoom, selection, search) — switching never re-scans.
     @AppStorage("mapMode") private var mapMode = MapMode.treemap
+    /// Why the last Move to Trash from a map removed nothing.
+    @State private var trashError: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -239,9 +241,15 @@ private struct TreemapPane: View {
 
             Divider().overlay(theme.separator)
             switch mapMode {
-            case .treemap: TreemapView(controller: controller)
-            case .sunburst: SunburstView(controller: controller)
+            case .treemap: TreemapView(controller: controller, reportError: { trashError = $0 })
+            case .sunburst: SunburstView(controller: controller, reportError: { trashError = $0 })
             }
+        }
+        .alert("Couldn't move to the Trash", isPresented: Binding(
+            get: { trashError != nil }, set: { if !$0 { trashError = nil } }), presenting: trashError) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { reason in
+            Text(reason)
         }
         // The treemap has its own darker canvas; the sunburst floats on the
         // app's panel colour (same as the neighbouring panes).
@@ -275,6 +283,7 @@ private struct MapModePicker: View {
 private struct Breadcrumb: View {
     @Bindable var controller: ScanController
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let path = controller.zoomPath
@@ -299,14 +308,14 @@ private struct Breadcrumb: View {
                             ForEach(Array(path.dropFirst().enumerated()), id: \.element.id) { idx, node in
                                 Image(systemName: "chevron.compact.right")
                                     .font(.system(size: 10))
-                                    .foregroundStyle(theme.textSecondary.opacity(0.6))
+                                    .foregroundStyle(theme.textSecondary)
                                 segment(node, isCurrent: idx == path.count - 2)
                                     .id(node.id)
                             }
                         }
                     }
                     .onChange(of: controller.zoomRoot) { _, zoom in
-                        if let zoom { withAnimation { proxy.scrollTo(zoom.id, anchor: .trailing) } }
+                        if let zoom { withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo(zoom.id, anchor: .trailing) } }
                     }
                 }
             }
@@ -354,6 +363,9 @@ private struct ToolbarBar: View {
     @State private var searchText = ""
     @FocusState private var searchFocused: Bool
     @State private var searchTask: Task<Void, Never>?
+    /// The last query this field applied, to tell its own searches from a change
+    /// made elsewhere (a type filter or a rescan clears the search).
+    @State private var appliedSearch = ""
 
     var body: some View {
         HStack(spacing: 12) {
@@ -408,6 +420,7 @@ private struct ToolbarBar: View {
                 Button("") { searchFocused = true }
                     .keyboardShortcut("f", modifiers: .command)
                     .opacity(0).frame(width: 0)
+                    .accessibilityHidden(true)   // a shortcut carrier, not a control
             }
 
             if controller.root != nil {
@@ -480,10 +493,16 @@ private struct ToolbarBar: View {
                 .font(.system(size: 12))
                 .frame(minWidth: 60, maxWidth: 150)
                 .focused($searchFocused)
-                .onSubmit { controller.setSearch(searchText) }
+                .onSubmit { applySearch(searchText) }
                 .onChange(of: searchText) { _, query in debounceSearch(query) }
+                .onChange(of: controller.searchQuery, initial: true) { _, query in
+                    guard query != appliedSearch else { return }
+                    searchTask?.cancel()
+                    appliedSearch = query
+                    searchText = query
+                }
             if !searchText.isEmpty {
-                Button { searchText = ""; controller.setSearch("") } label: {
+                Button { searchText = ""; applySearch("") } label: {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 11))
                 }
                 .buttonStyle(.plain).foregroundStyle(theme.textSecondary)
@@ -498,11 +517,20 @@ private struct ToolbarBar: View {
 
     private func debounceSearch(_ query: String) {
         searchTask?.cancel()
+        // Already the applied search: the field was just synced to it. Searching
+        // again would drop the type filter that cleared the search.
+        guard query != controller.searchQuery else { return }
         searchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 250_000_000)
             if Task.isCancelled { return }
-            controller.setSearch(query)
+            applySearch(query)
         }
+    }
+
+    private func applySearch(_ query: String) {
+        searchTask?.cancel()
+        appliedSearch = query
+        controller.setSearch(query)
     }
 }
 
@@ -525,7 +553,7 @@ private struct StatsStrip: View {
             if controller.isScanning {
                 Stat(value: Format.rate(controller.filesPerSecond), label: "scan", theme: theme, accent: true)
             } else if controller.phase == .finished {
-                Stat(value: String(format: "%.1fs", controller.elapsed), label: "done in", theme: theme)
+                Stat(value: Format.seconds(controller.elapsed), label: "done in", theme: theme)
                 if let date = controller.scanDate {
                     // J5.2: how stale the result is, refreshed every 30 s.
                     TimelineView(.periodic(from: .now, by: 30)) { _ in
@@ -694,6 +722,7 @@ private struct EmptyState: View {
             .foregroundStyle(theme.textSecondary)
             .padding(18)
             .help("Toggle theme")
+            .accessibilityLabel(isDark ? "Switch to light theme" : "Switch to dark theme")
         }
         .onAppear(perform: reload)
         .task {
@@ -728,6 +757,15 @@ private struct VolumeCard: View {
     @State private var hovering = false
 
     var body: some View {
+        Button(action: action) { label }
+            .buttonStyle(RowButtonStyle())
+            .onHover { hovering = $0 }
+            .accessibilityLabel("\(volume.name), \(volume.kindLabel)")
+            .accessibilityValue("\(percent)% full, \(Format.bytes(volume.used)) used of \(Format.bytes(volume.total))")
+            .accessibilityHint("Analyze disk usage")
+    }
+
+    private var label: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
                 Image(nsImage: volume.icon)
@@ -770,10 +808,6 @@ private struct VolumeCard: View {
         }
         .padding(14)
         .frame(height: splashCardHeight, alignment: .top)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(volume.name), \(volume.kindLabel)")
-        .accessibilityValue("\(percent)% full, \(Format.bytes(volume.used)) used of \(Format.bytes(volume.total))")
-        .accessibilityHint("Analyze disk usage")
         .background(
             RoundedRectangle(cornerRadius: 12)
                 .fill(theme.panelBackground)
@@ -783,8 +817,6 @@ private struct VolumeCard: View {
                 .strokeBorder(hovering ? theme.accent : theme.separator, lineWidth: hovering ? 2 : 1)
         )
         .contentShape(RoundedRectangle(cornerRadius: 12))
-        .onHover { hovering = $0 }
-        .onTapGesture(perform: action)
     }
 
     private var usageColor: Color { Theme.usageColor(volume.usedFraction) }
@@ -806,6 +838,14 @@ private struct CleanupCard: View {
     @State private var hovering = false
 
     var body: some View {
+        Button(action: action) { label }
+            .buttonStyle(RowButtonStyle())
+            .onHover { hovering = $0 }
+            .accessibilityLabel("Low-Hanging Fruits, safe cleanup")
+            .accessibilityHint("Find and empty the Trash and well-known development caches")
+    }
+
+    private var label: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
                 Image(systemName: "sparkles")
@@ -841,15 +881,10 @@ private struct CleanupCard: View {
         }
         .padding(14)
         .frame(height: splashCardHeight, alignment: .top)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Low-Hanging Fruits, safe cleanup")
-        .accessibilityHint("Find and empty the Trash and well-known development caches")
         .background(RoundedRectangle(cornerRadius: 12).fill(theme.panelBackground))
         .overlay(RoundedRectangle(cornerRadius: 12)
             .strokeBorder(hovering ? theme.accent : theme.separator, lineWidth: hovering ? 2 : 1))
         .contentShape(RoundedRectangle(cornerRadius: 12))
-        .onHover { hovering = $0 }
-        .onTapGesture(perform: action)
     }
 }
 
@@ -860,6 +895,12 @@ private struct RemoteCard: View {
     @State private var hovering = false
 
     var body: some View {
+        Button(action: action) { label }
+            .buttonStyle(RowButtonStyle())
+            .onHover { hovering = $0 }
+    }
+
+    private var label: some View {
         HStack(spacing: 10) {
             Image(systemName: "network")
                 .font(.system(size: 22))
@@ -884,8 +925,6 @@ private struct RemoteCard: View {
         .overlay(RoundedRectangle(cornerRadius: 12)
             .strokeBorder(hovering ? theme.accent : theme.separator, lineWidth: hovering ? 2 : 1))
         .contentShape(RoundedRectangle(cornerRadius: 12))
-        .onHover { hovering = $0 }
-        .onTapGesture(perform: action)
     }
 }
 
@@ -977,6 +1016,14 @@ private struct VMCard: View {
     private var icon: String { scope == .full ? "cube.transparent.fill" : "square.stack.3d.up.fill" }
 
     var body: some View {
+        Button(action: action) { label }
+            .buttonStyle(RowButtonStyle())
+            .disabled(!enabled)
+            .onHover { if enabled { hovering = $0 } }
+            .help(enabled ? "Analyze this VM" : "\(machine.runtime.rawValue) is stopped — start it to analyze")
+    }
+
+    private var label: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
                 Image(systemName: icon)
@@ -1023,9 +1070,6 @@ private struct VMCard: View {
         )
         .opacity(enabled ? 1 : 0.5)
         .contentShape(RoundedRectangle(cornerRadius: 12))
-        .onHover { if enabled { hovering = $0 } }
-        .onTapGesture { if enabled { action() } }
-        .help(enabled ? "Analyze this VM" : "\(machine.runtime.rawValue) is stopped — start it to analyze")
     }
 }
 
@@ -1036,6 +1080,13 @@ private struct ContainerEngineCard: View {
     @State private var hovering = false
 
     var body: some View {
+        Button(action: action) { label }
+            .buttonStyle(RowButtonStyle())
+            .onHover { hovering = $0 }
+            .help("Analyze \(engine.displayName) images & containers")
+    }
+
+    private var label: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
                 Image(systemName: "square.stack.3d.up.fill")
@@ -1069,9 +1120,6 @@ private struct ContainerEngineCard: View {
                 .strokeBorder(hovering ? theme.accent : theme.separator, lineWidth: hovering ? 2 : 1)
         )
         .contentShape(RoundedRectangle(cornerRadius: 12))
-        .onHover { hovering = $0 }
-        .onTapGesture(perform: action)
-        .help("Analyze \(engine.displayName) images & containers")
     }
 }
 
@@ -1082,6 +1130,13 @@ private struct KubeContextCard: View {
     @State private var hovering = false
 
     var body: some View {
+        Button(action: action) { label }
+            .buttonStyle(RowButtonStyle())
+            .onHover { hovering = $0 }
+            .help("Analyze PVC storage on \(context.name)")
+    }
+
+    private var label: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
                 Image(systemName: "sailboat.fill")
@@ -1097,7 +1152,7 @@ private struct KubeContextCard: View {
                 if context.isCurrent {
                     Text("current").font(.system(size: 9, weight: .bold)).foregroundStyle(theme.accent)
                         .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Capsule().fill(theme.accent.opacity(0.16)))
+                        .background(Capsule().fill(theme.badgeFill(theme.accent)))
                 }
             }
             HStack {
@@ -1113,9 +1168,15 @@ private struct KubeContextCard: View {
         .overlay(RoundedRectangle(cornerRadius: 12)
             .strokeBorder(hovering ? theme.accent : theme.separator, lineWidth: hovering ? 2 : 1))
         .contentShape(RoundedRectangle(cornerRadius: 12))
-        .onHover { hovering = $0 }
-        .onTapGesture(perform: action)
-        .help("Analyze PVC storage on \(context.name)")
+    }
+}
+
+/// A card or a row that is one big button. It draws nothing but the pressed
+/// state, so the label keeps its look, while the keyboard and VoiceOver get what
+/// a tap gesture never gives them: something to reach and to press.
+struct RowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
 
@@ -1129,7 +1190,7 @@ struct PrimaryButtonStyle: ButtonStyle {
             .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 7)
-                    .fill(theme.accent.opacity(configuration.isPressed ? 0.75 : 1))
+                    .fill(theme.accentFill.opacity(configuration.isPressed ? 0.75 : 1))
             )
     }
 }

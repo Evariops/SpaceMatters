@@ -35,9 +35,9 @@ import Foundation
         #expect(compressed?.label == "compressed")
         let both = SizeDivergence.notable(onDisk: gb, apparent: 3 * gb, sparseExcess: gb, compressedExcess: gb)
         #expect(both?.label == "sparse + compressed")
-        // Unclassified gap (streamed scans, hardlink dedup): honest generic label.
+        // Unclassified gap (streamed scans, files left in iCloud): honest generic label.
         let unknown = SizeDivergence.notable(onDisk: gb, apparent: 3 * gb, sparseExcess: 0, compressedExcess: 0)
-        #expect(unknown?.label == "sparse or compressed")
+        #expect(unknown?.label == "sparse, compressed or cloud-only")
     }
 
     // MARK: Scanner classification (integration, real APFS)

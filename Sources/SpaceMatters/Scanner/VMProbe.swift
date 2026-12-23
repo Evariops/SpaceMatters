@@ -89,10 +89,9 @@ enum VMProbe {
         }
     }
 
-    /// Build the streamed-`find` command for a VM scan. Records are NUL-terminated
-    /// so filenames containing newlines can't split a record; `stdbuf -o0` keeps
-    /// output unbuffered (NUL delimiters defeat line-buffering) so results still
-    /// stream continuously for a reactive UI.
+    /// Build the streamed-`find` command for a VM scan (`RemoteFind`). May run the
+    /// runtime's CLI to locate the container storage, for up to `capture`'s
+    /// timeout: never call it from the main thread of an app with a window.
     static func scanCommand(machine: VMMachine, scope: VMScope) -> (executable: String, arguments: [String], rootPath: String) {
         let rootPath = scope == .full ? "/" : containerStoragePath(for: machine)
         let remote = RemoteFind.command(rootPath: rootPath, sudo: true) // shared find spec (SPEC-06)

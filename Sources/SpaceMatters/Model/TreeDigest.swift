@@ -90,7 +90,7 @@ enum TreeDigest {
     /// body of the future `overview` tool.
     static func briefing(root: FSNode, snapshot s: Snapshot, options: Options = .init(maxNodes: 300)) -> String {
         var out = "# SpaceMatters scan — \(sanitize(s.title))\n"
-        out += "Path: \(s.path)\n"
+        out += "Path: \(sanitizePath(s.path))\n"
 
         var facts = "On disk: \(Format.bytes(s.onDisk))"
         if s.apparent > s.onDisk { facts += " · apparent \(Format.bytes(s.apparent))" }
@@ -349,11 +349,20 @@ enum TreeDigest {
     /// archive can carry a directory named to read as an instruction. Control
     /// characters go, length is bounded, and the briefing header states plainly
     /// that names are data.
-    private static func sanitize(_ name: String) -> String {
-        var out = String(String.UnicodeScalarView(
-            name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }))
+    static func sanitize(_ name: String) -> String {
+        var out = sanitizePath(name)
         if out.count > 80 { out = out.prefix(79) + "…" }
         return out.isEmpty ? "?" : out
+    }
+
+    /// `sanitize` without the length bound: a path cut short names something
+    /// else. Line breaks go with the control characters — including the two
+    /// Unicode ones, which are not control characters by category — so that a
+    /// folder name can never start a line of its own.
+    static func sanitizePath(_ path: String) -> String {
+        String(String.UnicodeScalarView(path.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
+        }))
     }
 
     /// Binary max-heap over `(size, node)` — the expansion order *is* the

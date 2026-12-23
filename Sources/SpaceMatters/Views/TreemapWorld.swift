@@ -66,6 +66,8 @@ final class TreemapWorld {
         let depth: Int
         let isFileBlock: Bool
         let file: FileTileInfo?
+        /// Painted under its own children, which hide all of it but the gaps.
+        var isUnderlay = false
     }
 
     /// Identity of a tile across builds — what the morph pairs on.
@@ -162,6 +164,8 @@ final class TreemapWorld {
     private var entries: [ObjectIdentifier: Entry] = [:]
     /// LOD hysteresis state: nodes currently expanded.
     private var expanded: Set<ObjectIdentifier> = []
+    /// Version whose stale entries were already dropped (see `dropUnvisited`).
+    private var sweptVersion: UInt64?
     /// Weight drift (relative to the sibling total) below which an entry keeps
     /// its discrete decisions and only re-flows geometry — the "local moves" ε.
     static let epsilon = 0.02
@@ -169,7 +173,9 @@ final class TreemapWorld {
     // MARK: File-layout LRU (file LOD, generalising SPEC-05)
 
     private struct FileLayout {
-        let count: Int64
+        /// Data version the listing was read at: any change on disk moves it, a
+        /// file count alone misses a file that grew, was renamed or replaced.
+        let version: UInt64
         let files: [FileTileInfo]
         let unitRects: [CGRect]
     }
@@ -189,6 +195,7 @@ final class TreemapWorld {
             fileLayouts.removeAll(keepingCapacity: true)
             fileLayoutOrder.removeAll(keepingCapacity: true)
             expanded.removeAll(keepingCapacity: true)
+            sweptVersion = nil
             rootID = rid
         }
         self.version = version
@@ -220,7 +227,20 @@ final class TreemapWorld {
                                        dy: -visible.height * Self.buildMargin)
         walk(node: root, rect: worldBounds, depth: 0, inflated: inflated, scale: scale,
              lod: lod, needsRegions: needsRegions, files: files, into: &result)
+        dropUnvisited()
         return result
+    }
+
+    /// Once per data version, forget the entries the walk didn't validate. An
+    /// entry holds its node's children, so one left behind by a deleted folder
+    /// kept the whole deleted subtree in memory for as long as the scan lived.
+    /// A folder that was merely off screen is decided again when it comes back.
+    private func dropUnvisited() {
+        guard sweptVersion != version else { return }
+        sweptVersion = version
+        guard entries.contains(where: { $0.value.stamp != version }) else { return }
+        entries = entries.filter { $0.value.stamp == version }
+        expanded = expanded.filter { entries[$0] != nil }
     }
 
     private func walk(node: FSNode,
@@ -269,7 +289,8 @@ final class TreemapWorld {
         // below `cullSide` then show the folder's colour instead of punching a
         // hole to the background — a folder of thousands of sub-pixel children
         // used to read as a black rectangle.
-        result.tiles.append(Tile(rect: rect, node: node, depth: depth, isFileBlock: false, file: nil))
+        result.tiles.append(Tile(rect: rect, node: node, depth: depth, isFileBlock: false, file: nil,
+                                 isUnderlay: true))
 
         for i in entry.items.indices {
             let item = entry.items[i]
@@ -303,7 +324,8 @@ final class TreemapWorld {
         let projMin = min(rect.width * scale.sx, rect.height * scale.sy)
         if projMin > lod.filesSide, let layout = fileLayout(for: node, files: files, pending: &result.pendingFiles) {
             // Underlay (see `walk`): culled tiny files show the block, not a hole.
-            result.tiles.append(Tile(rect: rect, node: node, depth: depth, isFileBlock: true, file: nil))
+            result.tiles.append(Tile(rect: rect, node: node, depth: depth, isFileBlock: true, file: nil,
+                                     isUnderlay: true))
             for i in layout.files.indices {
                 let u = layout.unitRects[i]
                 let r = CGRect(x: rect.minX + u.minX * rect.width,
@@ -318,22 +340,24 @@ final class TreemapWorld {
         result.tiles.append(Tile(rect: rect, node: node, depth: depth, isFileBlock: true, file: nil))
     }
 
+    /// The files of `node` laid out in the unit square, or `nil` to keep the single
+    /// block. An empty answer is never kept: it means "not now" (scan running,
+    /// listing in flight or unreadable), and remembering it would hide the files
+    /// for good once they can be listed.
     private func fileLayout(for node: FSNode,
                             files: (FSNode) -> [FileTileInfo]?,
                             pending: inout Bool) -> FileLayout? {
         let id = ObjectIdentifier(node)
-        let count = node.directFileCount
-        if let cached = fileLayouts[id], cached.count == count {
-            return cached.files.isEmpty ? nil : cached
-        }
+        if let cached = fileLayouts[id], cached.version == version { return cached }
         guard let listing = files(node) else {
             pending = true                 // in flight — caller re-builds when it lands
             return nil
         }
         let sorted = listing.filter { $0.size > 0 }.sorted { $0.size > $1.size }
+        guard !sorted.isEmpty else { return nil }
         let weights = sorted.map { Double($0.size) }
         let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
-        let layout = FileLayout(count: count, files: sorted,
+        let layout = FileLayout(version: version, files: sorted,
                                 unitRects: TreemapLayout.squarifySorted(weights, into: unit))
         fileLayouts[id] = layout
         fileLayoutOrder.removeAll { $0 == id }
@@ -341,7 +365,7 @@ final class TreemapWorld {
         if fileLayoutOrder.count > Self.fileLayoutCap {
             fileLayouts.removeValue(forKey: fileLayoutOrder.removeFirst())
         }
-        return layout.files.isEmpty ? nil : layout
+        return layout
     }
 
     // MARK: Entries — lazy build + ε-stable revalidation ("local moves")

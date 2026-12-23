@@ -66,13 +66,14 @@ import Foundation
     }
 
     /// Keys as the frame loop applies them: one at a time, each followed by the
-    /// refresh that would precede the next frame.
+    /// next frame — drawn, because a question nobody saw takes no answer.
     @discardableResult
     private func press(_ app: TUIApp, _ keys: [TerminalKey]) -> Bool {
         var open = true
         for key in keys where open {
             open = app.apply(key)
             app.refresh()
+            _ = app.render(width: 100, height: 24)
         }
         return open
     }
@@ -266,6 +267,10 @@ import Foundation
         }
         let (app, host) = browse(fixture())
         #expect(app.apply(batch: [.char("D")]) == .awaitAnswer)
+        // Typed ahead, read on its own, but before the question was drawn.
+        #expect(app.apply(batch: [.char("y")]) == .awaitAnswer)
+        #expect(host.deletions.isEmpty)
+        _ = app.render(width: 100, height: 24)
         #expect(app.apply(batch: [.char("y"), .char("y")]) == .awaitAnswer)
         #expect(host.deletions.isEmpty)
         #expect(app.isConfirming)
@@ -326,8 +331,8 @@ import Foundation
         #expect(text(app.render(width: 120, height: 12)).contains("never read"))
         press(app, [.char("d")])
         guard case .confirm(let confirm)? = app.overlay else { Issue.record("no confirmation"); return }
-        #expect(confirm.lines.first == "Size unknown — this folder was never read")
-        #expect(!confirm.lines.contains { $0.contains("0 B") })
+        #expect(confirm.facts.first == .prose("Size unknown — this folder was never read"))
+        #expect(!text(app.render(width: 100, height: 24)).contains(" 0 B on disk"))
         #expect(host.deletions.isEmpty)
     }
 
@@ -339,7 +344,8 @@ import Foundation
         let (app, _) = browse(fixture(), host: host)
         press(app, [.char("d")])
         guard case .confirm(let confirm)? = app.overlay else { Issue.record("no confirmation"); return }
-        #expect(confirm.lines.first?.hasPrefix("At least") == true)
+        guard case .prose(let size)? = confirm.facts.first else { Issue.record("no size"); return }
+        #expect(size.hasPrefix("At least"))
     }
 
     /// `--tui <path>` never shows the menu at first, so the probes wait for it
@@ -485,7 +491,7 @@ import Foundation
             Issue.record("no confirmation"); return
         }
         #expect(confirm.requiresYes)
-        #expect(confirm.lines.joined().contains("npm cache"))
+        #expect(text(app.render(width: 100, height: 24)).contains("npm cache"))
         press(app, [.char("y")])
         #expect(host.cleaned == 1)
     }
@@ -790,10 +796,12 @@ import Foundation
         // fits after it.
         for line in ["  12.4 GiB   48.2%  ████▊  Library/", "↑↓ move   → open   ← up   · ⏎ ⌫ …",
                      "┌─ Keys ─┐", "│ x │"] {
-            #expect(TextCell.width(Glyphs.asciify(line)) == TextCell.width(line), "\(line)")
+            let swapped = Glyphs.asciify(line, ascii: true)
+            #expect(swapped != line)
+            #expect(TextCell.width(swapped) == TextCell.width(line), "\(line)")
         }
         // Names are data, not chrome: they are left alone.
-        #expect(Glyphs.asciify("日本語-café-📦.txt") == "日本語-café-📦.txt")
+        #expect(Glyphs.asciify("日本語-café-📦.txt", ascii: true) == "日本語-café-📦.txt")
     }
 
     // MARK: Golden frames
@@ -905,7 +913,8 @@ import Foundation
 
     @Test func wrappingKeepsWholeWords() {
         #expect(TextCell.wrap("one two three", 8) == ["one two", "three"])
-        #expect(TextCell.wrap("supercalifragilistic", 6) == ["super…"])
+        // A word wider than the line goes on, whole, on the next one.
+        #expect(TextCell.wrap("supercalifragilistic", 6) == ["superc", "alifra", "gilist", "ic"])
     }
 
     /// A path keeps every character: broken after a `/`, or mid-name when a
@@ -939,6 +948,9 @@ final class FakeHost: TUIHost {
 
     var tree: FSNode?
     var phase: TUIStatus.Phase = .ready
+    var failure: String?
+    var treeVersion: UInt64 = 0
+    var rootPath = "/scan"
     var isHostScan = true
     var skipped: Int64 = 0
     var busy: String?
@@ -947,9 +959,11 @@ final class FakeHost: TUIHost {
     var cleanup = TUICleanupState()
     var table: TUITable?
     var notes: [String] = []
+    /// Paths that left the scan since the screen was drawn.
+    var gone: Set<String> = []
 
     // What the interface asked for.
-    private(set) var deletions: [(name: String, permanently: Bool)] = []
+    private(set) var deletions: [(name: String, path: String, permanently: Bool)] = []
     private(set) var started: [String] = []
     private(set) var toggled: [String] = []
     private(set) var cleaned = 0
@@ -961,8 +975,10 @@ final class FakeHost: TUIHost {
     var status: TUIStatus {
         var status = TUIStatus()
         status.phase = phase
+        status.failure = failure
+        status.treeVersion = treeVersion
         status.rootName = tree?.name ?? ""
-        status.rootPath = "/scan"
+        status.rootPath = rootPath
         status.onDisk = tree?.sizeOnDisk ?? 0
         status.files = tree?.fileCount.load(ordering: .relaxed) ?? 0
         status.folders = 1
@@ -993,14 +1009,23 @@ final class FakeHost: TUIHost {
 
     func goHome() { wentHome += 1 }
     func rescanAll() { rescanned.append("*") }
-    func rescan(_ node: FSNode) { rescanned.append(node.name) }
+    func rescan(_ path: String) { rescanned.append(path) }
     func cancelScan() {}
 
-    func files(in node: FSNode) -> [TUIFile] { node.directFileCount > 0 ? files : [] }
-    func path(of node: FSNode) -> String? { "/scan/" + node.name }
+    func files(in path: String) -> [TUIFile] { path == rootPath ? files : [] }
 
-    func delete(_ target: TUITarget, permanently: Bool) {
-        deletions.append((target.name, permanently))
+    func deletion(of target: TUITarget) -> ScanController.DeletionTarget? {
+        if gone.contains(target.path) { return nil }
+        switch target {
+        case .folder(let node, let path):
+            return .init(path: path, name: node.name, isDirectory: true, bytes: node.sizeOnDisk)
+        case .file(let file, _):
+            return .init(path: target.path, name: file.name, isDirectory: false, bytes: file.bytes)
+        }
+    }
+
+    func delete(_ target: ScanController.DeletionTarget, permanently: Bool) {
+        deletions.append((target.name, target.path, permanently))
     }
 
     func copyBriefing() { briefings += 1 }

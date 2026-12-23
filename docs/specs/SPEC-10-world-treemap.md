@@ -4,7 +4,7 @@
 > **Paradigm flaw observed** (captures at two window sizes): the layout is a **function of the viewport**. Freezing the discrete decisions ([TreemapLayout.Cache](../../Sources/SpaceMatters/Views/TreemapLayout.swift#L57)) makes the resize *monotone*, but the cache is invalidated on every `version` bump (scan tick at 10 Hz, FSEvents refresh) and the decisions are re-decided **at the current window rect** — two invalidations at two sizes → two unrelated worlds, the big blocks change place. The "world" is re-rolled permanently.
 > **Architecture decision (proposed)**: invert the paradigm, in the manner of an open-world game engine — **the layout is a pure function of the data, computed in world coordinates; the viewport is only a camera; the level of detail is a rendering decision; data changes are local animated touch-ups, never a global re-roll.** As a product bonus: the treemap becomes **navigable like Google Maps** (trackpad pan, continuous zoom toward the cursor, detail that reveals itself on zoom-in).
 > **Prerequisite**: PR #24 (Metal renderer as the sole rendering path, [Camera.ortho](../../Sources/SpaceMatters/Views/TreemapMetalRenderer.swift#L39) already decoupling viewport and instances).
-> **Status**: 📋 **PROPOSED** — to be planned. Replaces the "frozen reference" mechanic of SPEC-09/PR #17 with a world model; generalizes SPEC-05; prepares the 3D activation of SPEC-09 §9.
+> **Status**: ✅ **IMPLEMENTED** (PR #25), except ⌘0: it was never bound, and [issue #54](https://github.com/Evariops/SpaceMatters/issues/54) now asks for it to reset the interface scale. Replaces the "frozen reference" mechanic of SPEC-09/PR #17 with a world model; generalizes SPEC-05; prepares the 3D activation of SPEC-09 §9.
 
 ## 1. Objective
 

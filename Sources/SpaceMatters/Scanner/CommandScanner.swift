@@ -31,8 +31,11 @@ final class CommandScanner: ScanBackend {
     var failure: String? { failureLock.lock(); defer { failureLock.unlock() }; return _failure }
     private func setFailure(_ msg: String) { failureLock.lock(); if _failure == nil { _failure = msg }; failureLock.unlock() }
 
-    // Touched only by the single reader thread.
-    private var nodes: [String: FSNode] = [:]
+    // Touched only by the single reader thread. Keyed by the path's raw bytes,
+    // which is what tells two folders apart over there: as `String`s, the two
+    // spellings of an accented name compare equal, and every byte sequence that
+    // isn't UTF-8 decodes to the same replacement character.
+    private var nodes: [[UInt8]: FSNode] = [:]
     private var largestFile: [ObjectIdentifier: Int64] = [:]
 
     private let extLock = NSLock()
@@ -53,7 +56,7 @@ final class CommandScanner: ScanBackend {
     // MARK: ScanBackend
 
     func start() {
-        nodes[rootPath] = root
+        nodes[Array(rootPath.utf8)] = root
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -62,6 +65,9 @@ final class CommandScanner: ScanBackend {
         let errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
+        // `ssh` reads its standard input, and ours is the keyboard when the app
+        // runs in a terminal: left inherited, it eats keystrokes.
+        process.standardInput = FileHandle.nullDevice
 
         let thread = Thread { [weak self] in
             self?.readLoop(outPipe.fileHandleForReading, errHandle: errPipe.fileHandleForReading, process: process)
@@ -149,17 +155,27 @@ final class CommandScanner: ScanBackend {
         flushAccumulator() // propagate the final directory's batch
 
         process.waitUntilExit()
-        while errThread.isExecuting { usleep(2000) } // let stderr finish (EOF after exit)
+        // Let stderr finish (EOF after exit). Not `isExecuting`: that is also false
+        // for a thread that hasn't had its first turn yet, and what a quick
+        // command complained about would be lost.
+        while !errThread.isFinished { usleep(2000) }
 
         // Diagnose a hard failure: a non-zero exit, or a "successful" run that
         // produced nothing (busybox `find` without -printf, missing stdbuf, sudo
         // denied) — the difference between "empty volume" and "broken scan".
+        // An exit of 1 after results is neither: `find` ends that way as soon as
+        // one folder was off limits or vanished under it, having listed all the
+        // rest. Anything else (255: `ssh` lost the connection) is a scan cut
+        // short, whatever it had time to print.
         if !cancelledFlag.load(ordering: .relaxed) {
             let errText = errBox.withLock { String(decoding: $0, as: UTF8.self) }
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let code = process.terminationStatus
             let produced = root.fileCount.load(ordering: .relaxed) > 0 || dirCountAtomic.load(ordering: .relaxed) > 1
-            if code != 0 {
+            if code == 1, produced, process.terminationReason == .exit {
+                let skipped = errText.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("find:") }.count
+                errAtomic.wrappingAdd(Int64(max(1, skipped)), ordering: .relaxed)
+            } else if code != 0 {
                 setFailure("Scan command failed (exit \(code)).\(errText.isEmpty ? "" : "\n\(String(errText.prefix(400)))")")
             } else if !produced {
                 setFailure("Scan produced no results — the VM may lack GNU find / stdbuf, or sudo was denied.\(errText.isEmpty ? "" : "\n\(String(errText.prefix(400)))")")
@@ -201,21 +217,20 @@ final class CommandScanner: ScanBackend {
             errAtomic.wrappingAdd(1, ordering: .relaxed)
             return
         }
-        let path = String(decoding: bytes[(t3 + 1)...], as: UTF8.self)
+        let path = Array(bytes[(t3 + 1)...])
+        let (parentPath, name) = Self.split(path)
 
         if type == 0x64 { // 'd' directory
-            if path == rootPath || nodes[path] != nil {
+            if nodes[path] != nil { // the root, or a folder listed twice
                 dirCountAtomic.wrappingAdd(1, ordering: .relaxed)
                 return
             }
-            let (parentPath, name) = Self.split(path)
             let parent = nodes[parentPath] ?? root
-            let node = FSNode(name: name, parent: parent, isDirectory: true)
+            let node = FSNode(name: String(decoding: name, as: UTF8.self), parent: parent, isDirectory: true)
             parent.appendChild(node)
             nodes[path] = node
             dirCountAtomic.wrappingAdd(1, ordering: .relaxed)
         } else { // file, symlink, etc.
-            let (parentPath, name) = Self.split(path)
             let parent = nodes[parentPath] ?? root
             // `find` lists a directory's files consecutively: accumulate them and
             // walk the ancestor chain once per directory, not once per file.
@@ -227,7 +242,9 @@ final class CommandScanner: ScanBackend {
             // (ext4 has no transparent compression to mistake it for.)
             if physical < logical { accSparseExcess += logical - physical }
 
-            let key = ExtKey(fileName: name)
+            let key = name.withUnsafeBytes { raw in
+                raw.baseAddress.map { ExtKey(name: $0, length: raw.count) } ?? ExtKey.none
+            }
             extLock.lock()
             extStats[key, default: ExtStat()].add(logical: logical, physical: physical)
             extLock.unlock()
@@ -281,10 +298,12 @@ final class CommandScanner: ScanBackend {
         return value
     }
 
-    private static func split(_ path: String) -> (parent: String, name: String) {
-        guard let idx = path.lastIndex(of: "/") else { return ("/", path) }
-        if idx == path.startIndex { return ("/", String(path[path.index(after: idx)...])) }
-        return (String(path[..<idx]), String(path[path.index(after: idx)...]))
+    /// On bytes, like the keys: `/` followed by a combining accent is a single
+    /// `Character`, so a `String` would not find that slash at all.
+    private static func split(_ path: [UInt8]) -> (parent: [UInt8], name: ArraySlice<UInt8>) {
+        let slash: UInt8 = 0x2F
+        guard let idx = path.lastIndex(of: slash) else { return ([slash], path[...]) }
+        return (idx == 0 ? [slash] : Array(path[..<idx]), path[(idx + 1)...])
     }
 
     private func markFinished() {

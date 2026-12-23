@@ -15,13 +15,16 @@ struct DirectoryTable: NSViewRepresentable {
     let theme: Theme
     /// Bumps whenever the controller refreshes, so live sizes repaint.
     let version: UInt64
-    let requestDelete: (ScanController.OutlineRow) -> Void
+    /// Ask before a permanent delete, or before a big move to the Trash.
+    let requestDelete: (ScanController.DeletionTarget) -> Void
+    let requestTrash: ([ScanController.DeletionTarget]) -> Void
     let reportError: (String) -> Void
     let quickLook: (URL) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(controller: controller, theme: theme,
-                    requestDelete: requestDelete, reportError: reportError, quickLook: quickLook)
+                    requestDelete: requestDelete, requestTrash: requestTrash,
+                    reportError: reportError, quickLook: quickLook)
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -67,6 +70,7 @@ struct DirectoryTable: NSViewRepresentable {
         coord.controller = controller
         coord.theme = theme
         coord.requestDelete = requestDelete
+        coord.requestTrash = requestTrash
         coord.reportError = reportError
         coord.quickLook = quickLook
         coord.update(rows: rows)
@@ -76,7 +80,8 @@ struct DirectoryTable: NSViewRepresentable {
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var controller: ScanController
         var theme: Theme
-        var requestDelete: (ScanController.OutlineRow) -> Void
+        var requestDelete: (ScanController.DeletionTarget) -> Void
+        var requestTrash: ([ScanController.DeletionTarget]) -> Void
         var reportError: (String) -> Void
         var quickLook: (URL) -> Void
 
@@ -89,12 +94,14 @@ struct DirectoryTable: NSViewRepresentable {
         private var hoveredRow = -1
 
         init(controller: ScanController, theme: Theme,
-             requestDelete: @escaping (ScanController.OutlineRow) -> Void,
+             requestDelete: @escaping (ScanController.DeletionTarget) -> Void,
+             requestTrash: @escaping ([ScanController.DeletionTarget]) -> Void,
              reportError: @escaping (String) -> Void,
              quickLook: @escaping (URL) -> Void) {
             self.controller = controller
             self.theme = theme
             self.requestDelete = requestDelete
+            self.requestTrash = requestTrash
             self.reportError = reportError
             self.quickLook = quickLook
         }
@@ -232,27 +239,20 @@ struct DirectoryTable: NSViewRepresentable {
             }
         }
 
-        /// ⌘⌫ → move the whole selection to the Trash (reversible; no confirm).
+        /// ⌘⌫ → move the whole selection to the Trash. Reversible, so it acts at
+        /// once up to `BulkDeletion`'s threshold and asks beyond it.
         /// Gated while scanning (J4.4): deleting mid-scan would corrupt totals.
         func trashSelection() {
             guard controller.isHostScan else { return }
             guard !controller.isScanning else { NSSound.beep(); return }
-            let targets = selectedRows()
-            guard !targets.isEmpty else { return }
-            Task { @MainActor in
-                var failed: [String] = []
-                for row in targets {
-                    let ok: Bool
-                    switch row.kind {
-                    case .directory(let node): ok = await controller.remove(directory: node, permanently: false)
-                    case .file(let f, let parent): ok = await controller.remove(file: f, parent: parent, permanently: false)
-                    }
-                    if !ok { failed.append(Self.displayName(row)) }
-                }
-                if !failed.isEmpty {
-                    let list = failed.prefix(3).joined(separator: ", ")
-                    reportError("Couldn't move \(failed.count == 1 ? "“\(list)”" : "\(failed.count) items (\(list)…)") to the Trash.")
-                }
+            let selected = selectedRows()
+            guard !selected.isEmpty else { return }
+            let targets = BulkDeletion.topLevel(selected.compactMap { controller.deletionTarget(for: $0) })
+            guard !targets.isEmpty else { NSSound.beep(); return }
+            if BulkDeletion.needsConfirmation(targets) {
+                requestTrash(targets)
+            } else {
+                TrashAction.run(targets, controller: controller, report: reportError)
             }
         }
 
@@ -313,6 +313,9 @@ struct DirectoryTable: NSViewRepresentable {
             let item = rows[row]
             guard let path = itemPath(item) else { return nil }
             let menu = NSMenu()
+            // AppKit would otherwise re-enable every item that has a target, and
+            // offer to delete in the middle of a scan.
+            menu.autoenablesItems = false
 
             if controller.isHostScan {
                 menu.addItem(action("Quick Look", { [weak self] in self?.quickLook(URL(fileURLWithPath: path)) }))
@@ -320,27 +323,23 @@ struct DirectoryTable: NSViewRepresentable {
                 menu.addItem(action("Reveal in Finder", { [weak self] in self?.controller.revealInFinder(path) }))
                 menu.addItem(action("Copy Path", { [weak self] in self?.controller.copyPath(path) }))
                 menu.addItem(.separator())
-                let trash = action("Move to Trash", { [weak self] in self?.trashRow(item) })
-                trash.isEnabled = !controller.isScanning
+                // Resolved now, not on click: rows can be rebuilt under the open menu.
+                let target = controller.deletionTarget(for: item)
+                let trash = action("Move to Trash", { [weak self] in
+                    guard let self, let target else { return }
+                    TrashAction.run([target], controller: controller, report: reportError)
+                })
+                trash.isEnabled = target != nil && !controller.isScanning
                 menu.addItem(trash)
-                let del = action("Delete Permanently…", { [weak self] in self?.requestDelete(item) })
-                del.isEnabled = !controller.isScanning
+                let del = action("Delete Permanently…", { [weak self] in
+                    if let target { self?.requestDelete(target) }
+                })
+                del.isEnabled = target != nil && !controller.isScanning
                 menu.addItem(del)
             } else {
                 menu.addItem(action("Copy Path (in VM)", { [weak self] in self?.controller.copyPath(path) }))
             }
             return menu
-        }
-
-        private func trashRow(_ row: ScanController.OutlineRow) {
-            Task { @MainActor in
-                let ok: Bool
-                switch row.kind {
-                case .directory(let node): ok = await controller.remove(directory: node, permanently: false)
-                case .file(let f, let parent): ok = await controller.remove(file: f, parent: parent, permanently: false)
-                }
-                if !ok { reportError("“\(Self.displayName(row))” couldn't be moved to the Trash. It may be on a read-only or network volume.") }
-            }
         }
 
         private func action(_ title: String, _ handler: @escaping () -> Void) -> NSMenuItem {

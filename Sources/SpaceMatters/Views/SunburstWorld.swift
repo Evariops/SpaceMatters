@@ -35,6 +35,11 @@ final class SunburstWorld {
         /// Aggregate remainder closing a ring over sub-pixel siblings (`node`
         /// is then the *parent*) — the polar twin of the treemap's underlay.
         var isTail = false
+        /// What those siblings weigh together: `node`'s own size is far more.
+        var tailBytes: Int64 = 0
+        /// Which of the parent's merged runs this is: a ring can hold several, and
+        /// they must not share one identity.
+        var tailRun = 0
     }
 
     /// Identity of an arc across builds — what the morph pairs on (the polar
@@ -43,12 +48,14 @@ final class SunburstWorld {
         let id: ObjectIdentifier
         let isFileBlock: Bool
         let isTail: Bool
+        let tailRun: Int
         let fileName: String?
 
         init(_ arc: Arc) {
             id = ObjectIdentifier(arc.node)
             isFileBlock = arc.isFileBlock
             isTail = arc.isTail
+            tailRun = arc.tailRun
             fileName = arc.file?.name
         }
     }
@@ -133,6 +140,8 @@ final class SunburstWorld {
     private var entries: [ObjectIdentifier: Entry] = [:]
     /// LOD hysteresis state: nodes currently expanded.
     private var expanded: Set<ObjectIdentifier> = []
+    /// Version whose stale entries were already dropped (see `dropUnvisited`).
+    private var sweptVersion: UInt64?
     /// Weight drift (relative to the sibling total) below which an entry keeps
     /// its sibling order and only re-flows the spans — the "local moves" ε.
     static let epsilon = 0.02
@@ -143,7 +152,9 @@ final class SunburstWorld {
     // MARK: File-layout LRU (file LOD inside a block arc)
 
     private struct FileLayout {
-        let count: Int64
+        /// Data version the listing was read at: any change on disk moves it, a
+        /// file count alone misses a file that grew, was renamed or replaced.
+        let version: UInt64
         let files: [FileTileInfo]
         let fractions: [(lo: Double, hi: Double)]
     }
@@ -163,6 +174,7 @@ final class SunburstWorld {
             fileLayouts.removeAll(keepingCapacity: true)
             fileLayoutOrder.removeAll(keepingCapacity: true)
             expanded.removeAll(keepingCapacity: true)
+            sweptVersion = nil
             rootID = rid
         }
         self.version = version
@@ -191,7 +203,19 @@ final class SunburstWorld {
         walk(node: root, a0: Self.startAngle, a1: Self.startAngle + 2 * .pi,
              childRing: 0, inflated: inflated, scale: scale, lod: lod,
              needsSpans: needsSpans, files: files, into: &result)
+        dropUnvisited()
         return result
+    }
+
+    /// Once per data version, forget the entries the walk didn't validate: one
+    /// left behind by a deleted folder keeps the whole deleted subtree in memory
+    /// (same sweep as `TreemapWorld.dropUnvisited`).
+    private func dropUnvisited() {
+        guard sweptVersion != version else { return }
+        sweptVersion = version
+        guard entries.contains(where: { $0.value.stamp != version }) else { return }
+        entries = entries.filter { $0.value.stamp == version }
+        expanded = expanded.filter { entries[$0] != nil }
     }
 
     /// Decide whether `node`'s children get drawn in ring `childRing`, then
@@ -233,24 +257,39 @@ final class SunburstWorld {
         guard !entry.items.isEmpty else { return }
 
         let span = a1 - a0
+        // Neighbouring sub-pixel children close up into one aggregate arc in the
+        // parent's colour (the polar underlay) instead of leaving a background
+        // wedge. Usually that is the ring's tail, but not always: the ε-stable
+        // order lags behind the weights, so a folder that just grew can still sit
+        // after sub-pixel siblings and must be drawn all the same.
+        var runStart: Double?
+        var runWeight = 0.0
+        var runCount = 0
+        func closeRun(at end: Double) {
+            guard let start = runStart else { return }
+            let bytes = Int64(runWeight)
+            let run = runCount
+            runStart = nil
+            runWeight = 0
+            runCount += 1
+            guard end > start,
+                  Self.arcBounds(a0: start, a1: end, r0: rIn, r1: rOut).intersects(inflated) else { return }
+            result.arcs.append(Arc(a0: start, a1: end, r0: rIn, r1: rOut,
+                                   node: node, depth: childRing,
+                                   isFileBlock: false, file: nil, isTail: true,
+                                   tailBytes: bytes, tailRun: run))
+        }
         for i in entry.items.indices {
             let item = entry.items[i]
             let f = entry.fractions[i]
             let ca0 = a0 + f.lo * span
             let ca1 = a0 + f.hi * span
-            // Weights descend, so the first sub-pixel child means everyone
-            // after it is sub-pixel too: close the ring with one aggregate
-            // remainder in the parent's colour (the polar underlay) instead of
-            // leaving a background wedge at the ring's tail.
             if (ca1 - ca0) * Double(rOut) * Double(scale) < lod.cullSize {
-                if a1 - ca0 > 0,
-                   Self.arcBounds(a0: ca0, a1: a1, r0: rIn, r1: rOut).intersects(inflated) {
-                    result.arcs.append(Arc(a0: ca0, a1: a1, r0: rIn, r1: rOut,
-                                           node: node, depth: childRing,
-                                           isFileBlock: false, file: nil, isTail: true))
-                }
-                break
+                if runStart == nil { runStart = ca0 }
+                runWeight += entry.weights[i]
+                continue
             }
+            closeRun(at: ca0)
             // Reach test on the whole *subtree* sector (through to the disc
             // edge): unlike the treemap, descendants extend radially outward —
             // they can be on screen while the node's own ring is not.
@@ -284,6 +323,7 @@ final class SunburstWorld {
                 }
             }
         }
+        closeRun(at: a1)
     }
 
     /// The node's own-files block: a single arc below `filesArc`, individual
@@ -309,9 +349,10 @@ final class SunburstWorld {
                 // ones with one own-files remainder (see `walk`).
                 if (fa1 - fa0) * Double(r1) * Double(scale) < lod.cullSize {
                     if a1 - fa0 > 0 {
+                        let rest = layout.files[i...].reduce(Int64(0)) { $0 + $1.size }
                         result.arcs.append(Arc(a0: fa0, a1: a1, r0: r0, r1: r1,
                                                node: node, depth: depth,
-                                               isFileBlock: true, file: nil, isTail: true))
+                                               isFileBlock: true, file: nil, isTail: true, tailBytes: rest))
                     }
                     break
                 }
@@ -325,19 +366,21 @@ final class SunburstWorld {
                                node: node, depth: depth, isFileBlock: true, file: nil))
     }
 
+    /// The files of `node` as fractions of its block, or `nil` to keep the single
+    /// arc. An empty answer is never kept: it means "not now" (scan running,
+    /// listing in flight or unreadable), and remembering it would hide the files
+    /// for good once they can be listed.
     private func fileLayout(for node: FSNode,
                             files: (FSNode) -> [FileTileInfo]?,
                             pending: inout Bool) -> FileLayout? {
         let id = ObjectIdentifier(node)
-        let count = node.directFileCount
-        if let cached = fileLayouts[id], cached.count == count {
-            return cached.files.isEmpty ? nil : cached
-        }
+        if let cached = fileLayouts[id], cached.version == version { return cached }
         guard let listing = files(node) else {
             pending = true                 // in flight — caller re-builds when it lands
             return nil
         }
         let sorted = listing.filter { $0.size > 0 }.sorted { $0.size > $1.size }
+        guard !sorted.isEmpty else { return nil }
         let total = sorted.reduce(0.0) { $0 + Double($1.size) }
         var acc = 0.0
         let fractions: [(lo: Double, hi: Double)] = sorted.map {
@@ -345,14 +388,14 @@ final class SunburstWorld {
             acc += Double($0.size)
             return (lo, total > 0 ? acc / total : 0)
         }
-        let layout = FileLayout(count: count, files: sorted, fractions: fractions)
+        let layout = FileLayout(version: version, files: sorted, fractions: fractions)
         fileLayouts[id] = layout
         fileLayoutOrder.removeAll { $0 == id }
         fileLayoutOrder.append(id)
         if fileLayoutOrder.count > Self.fileLayoutCap {
             fileLayouts.removeValue(forKey: fileLayoutOrder.removeFirst())
         }
-        return layout.files.isEmpty ? nil : layout
+        return layout
     }
 
     // MARK: Entries — lazy build + ε-stable revalidation ("local moves")

@@ -25,7 +25,7 @@ jobs:
 
       # CI mirror of the local prek hooks — local hooks are bypassable.
       - name: prek run --all-files
-        run: pipx run prek run --all-files
+        run: pipx run prek==0.6.1 run --all-files
 
   zizmor:
     name: Workflow security (zizmor)
@@ -68,8 +68,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Select latest Xcode
-        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -n 1)/Contents/Developer"
+      # Pinned: the Xcode decides the SDK, and the SDK decides how the app looks
+      # (macOS 26 design included). Same version in release.yml.
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app
 
       - name: Swift version
         run: swift --version
@@ -88,3 +90,27 @@ jobs:
             "$XCTEST/Contents/MacOS/$(basename "$XCTEST" .xctest)" \
             -instr-profile "$BIN/codecov/default.profdata" \
             -ignore-filename-regex 'Tests/'
+
+  # Everything above tests a debug build. What ships is compiled with
+  # -Ounchecked, which removes checks, and signed with the hardened runtime,
+  # which can stop the app from starting at all.
+  release-build:
+    name: Release build (launch + tests)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app
+
+      - name: Build app bundle (ad-hoc signature)
+        run: ./Packaging/bundle.sh release
+
+      - name: Launch it as signed
+        run: ./Packaging/smoke-test.sh
+
+      - name: Test (release configuration)
+        run: swift test -c release -Xswiftc -enable-testing

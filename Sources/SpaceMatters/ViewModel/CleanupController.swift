@@ -48,8 +48,9 @@ final class CleanupController {
     /// (detect and clean disagreeing), surfaced distinctly from plain failures.
     private(set) var lastRefused = 0
     /// Native cleaners that exited non-zero during the last clean ("Homebrew —
-    /// brew cleanup: …"). Surfaced as an alert; never retried as file removal —
-    /// the failure may be the vendor's lock doing its job.
+    /// brew cleanup: …"), and targets skipped because they became blocked since
+    /// the list was loaded. Surfaced as an alert; never retried as file removal
+    /// — the failure may be the vendor's lock doing its job.
     private(set) var lastNativeIssues: [String] = []
 
     private let catalog: [Cleanable]
@@ -308,11 +309,15 @@ final class CleanupController {
     /// the UI (`loadID` guards the writes), never the deletions, and the
     /// controller always lands back on a terminal state — an abandoned
     /// `.cleaning` would brick the mode (`load()` refuses under it).
+    ///
+    /// Each target is asked again whether it may be cleaned at all, right
+    /// before it is: the list can have been on screen for hours, and the app
+    /// that owns a cache may have been opened since.
     func cleanSelected() async {
         guard state == .ready, !selectedRows.isEmpty else { return }
         state = .cleaning
         let id = loadID
-        let before = totalSelected
+        var before = totalSelected
         let targets = selectedRows.map(\.item)
         let root = allowedRoot
         let temporaryRoots = self.temporaryRoots
@@ -326,16 +331,31 @@ final class CleanupController {
                 targetID: item.id, engine: "file", paths: item.paths,
                 bytesBefore: rows.first(where: { $0.id == item.id })?.size.bytes ?? 0)
             entry.activeTools = active[item.id]?.sorted() ?? []
+            if let reason = blockedReason(item, root) {
+                entry.refused = item.paths.count
+                entry.bytesAfter = entry.bytesBefore
+                before -= entry.bytesBefore // still there: not part of what was freed
+                entry.diagnostic = reason
+                journal(entry)
+                issues.append("\(item.name) — \(reason)")
+                if id == loadID, let idx = rows.firstIndex(where: { $0.id == item.id }) {
+                    rows[idx].size = .blocked(reason)
+                    rows[idx].selected = false
+                }
+                continue
+            }
             // Availability is resolved at clean time, not load time: the label
             // shown is a promise, the decision here is the truth.
             if let native = nativeLookup(item.id, root) {
                 entry.engine = native.label
+                journal(entry.started)
                 let result = await nativeRunner(native)
                 if !result.ok {
                     entry.diagnostic = result.diagnostic
                     issues.append("\(item.name) — \(native.label): \(result.diagnostic)")
                 }
             } else {
+                journal(entry.started)
                 let result = await Task.detached(priority: .userInitiated) {
                     CleanupEngine.clean(item, allowedRoot: root, temporaryRoots: temporaryRoots)
                 }.value
@@ -349,6 +369,7 @@ final class CleanupController {
                 CleanupEngine.size(of: item)
             }.value
             if case .sized(let bytes) = measure { entry.bytesAfter = bytes }
+            entry.timestamp = .init()
             journal(entry)
             if id == loadID { apply(measure, to: item.id) } // UI only — the batch continues
         }

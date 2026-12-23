@@ -19,7 +19,7 @@ disabled_rules:
   - statement_position
   - implicit_optional_initialization
   # Size metrics: SwiftUI view bodies and the hand-rolled scanner exceed the
-  # defaults by design; complexity work is tracked in AUDIT.md / PLAN-*.md.
+  # defaults by design.
   - function_body_length
   - file_length
   - type_body_length
@@ -27,7 +27,7 @@ disabled_rules:
   - nesting
   - large_tuple
   - function_parameter_count
-  # TODOs are intentional markers, tracked in the PLAN documents.
+  # TODOs are intentional markers.
   - todo
   # `let _ = x` is required inside @ViewBuilder bodies to register @Observable
   # reads (`_ = x` alone is an expression the builder rejects); the "redundant"

@@ -45,7 +45,7 @@ struct CleanupResultView: View {
         } message: {
             Text(confirmMessage)
         }
-        .alert("A cleaner reported a problem", isPresented: Binding(
+        .alert("Some items were not cleaned", isPresented: Binding(
             get: { !controller.lastNativeIssues.isEmpty },
             set: { if !$0 { controller.dismissNativeIssues() } })) {
             Button("OK", role: .cancel) {}
@@ -58,12 +58,12 @@ struct CleanupResultView: View {
         let names = controller.selectedRows.map(\.item.name).joined(separator: ", ")
         var message = "\(names) — about \(Format.bytes(controller.totalSelected)) will be reclaimed. "
             + "Caches are re-downloaded or rebuilt on demand."
-        // Targets whose bytes do not come back are named one by one rather than
+        // Targets that do not fully come back are named one by one rather than
         // covered by a blanket sentence: the warning appears exactly when it
         // applies, so it is never diluted into background noise.
         let permanent = controller.selectedRows.filter { !$0.item.regenerable }
         for row in permanent {
-            message += "\n\n⚠️ \(row.item.name) is not a cache: \(row.item.note)"
+            message += "\n\n⚠️ \(row.item.name) is not only a cache: \(row.item.note)"
         }
         let tools = activeWarnings.values.reduce(into: Set<String>()) { $0.formUnion($1) }
         if !tools.isEmpty {
@@ -99,6 +99,7 @@ struct CleanupResultView: View {
                 Image(systemName: isDark ? "sun.max.fill" : "moon.fill")
             }
             .buttonStyle(.plain).foregroundStyle(theme.textSecondary)
+            .accessibilityLabel(isDark ? "Switch to light theme" : "Switch to dark theme")
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
         .background(theme.panelBackground)
@@ -147,7 +148,7 @@ struct CleanupResultView: View {
                 .font(.system(size: 15, weight: .semibold).monospacedDigit())
                 .foregroundStyle(accent ? theme.accent : theme.textPrimary)
             Text(subtitle)
-                .font(.system(size: 9)).foregroundStyle(theme.textSecondary.opacity(0.8))
+                .font(.system(size: 9)).foregroundStyle(theme.textSecondary)
         }
         .frame(width: 170, alignment: .leading)
         .padding(.horizontal, 10).padding(.vertical, 7)
@@ -212,7 +213,7 @@ struct CleanupResultView: View {
             Spacer()
             Text(Format.bytes(controller.totalSelected))
                 .font(.system(size: 11, weight: .medium).monospacedDigit())
-                .foregroundStyle(controller.totalSelected > 0 ? theme.textPrimary : theme.textSecondary.opacity(0.6))
+                .foregroundStyle(controller.totalSelected > 0 ? theme.textPrimary : theme.textSecondary)
                 .frame(width: 80, alignment: .trailing)
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
@@ -243,8 +244,8 @@ struct CleanupResultView: View {
                 Text(controller.rows.allSatisfy(\.item.regenerable)
                      ? "Everything here is safe to remove: caches and build output are "
                        + "re-downloaded or rebuilt when needed."
-                     : "Safe to remove — though the rows marked below are not caches and "
-                       + "will not come back. Select those one by one.")
+                     : "Safe to remove — though the rows marked “not only a cache” hold data "
+                       + "that will not come back. Select those one by one.")
                     .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
             }
             Spacer()
@@ -260,7 +261,7 @@ struct CleanupResultView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 6)
                     .background(Capsule().fill(controller.selectedRows.isEmpty
-                                               ? Color.gray.opacity(0.4) : Color(hex: 0xE0915A)))
+                                               ? Color.gray.opacity(0.4) : theme.warningFill))
             }
             .buttonStyle(.plain)
             .disabled(controller.selectedRows.isEmpty || controller.state != .ready)
@@ -310,6 +311,7 @@ private struct CleanupRowView: View {
     let total: Int64
     let disabled: Bool
     let toggle: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 8) {
@@ -333,26 +335,26 @@ private struct CleanupRowView: View {
                 .lineLimit(1)
                 .layoutPriority(1)
 
-            // The one distinction the row must carry on its face: these bytes
-            // do not come back. It is also why select-all skips the row, so the
-            // badge explains an absence the user would otherwise have to notice.
+            // The one distinction the row must carry on its face: some or all of
+            // these bytes do not come back. It is also why select-all skips the
+            // row, so the badge explains an absence the user would otherwise have to notice.
             if !row.item.regenerable {
-                Text("not a cache")
+                Text("not only a cache")
                     .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(Color(hex: 0xE0915A))
+                    .foregroundStyle(theme.warning)
                     .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(Capsule().fill(Color(hex: 0xE0915A).opacity(0.14)))
+                    .background(Capsule().fill(theme.badgeFill(theme.warning)))
                     .layoutPriority(1)
-                    .help("Deleting this frees space permanently — nothing regenerates it, "
+                    .help("Some or all of this is gone for good once deleted, "
                           + "so it is never included in Select all.")
             }
 
             if let native = row.nativeLabel {
                 Text("via \(native)")
                     .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(theme.accent.opacity(0.85))
+                    .foregroundStyle(theme.accent)
                     .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(Capsule().fill(theme.accent.opacity(0.12)))
+                    .background(Capsule().fill(theme.badgeFill(theme.accent)))
                     .layoutPriority(1)
             }
 
@@ -363,7 +365,7 @@ private struct CleanupRowView: View {
             // still in the tooltip and in the journal.
             Text(row.item.locationLabel ?? row.item.paths.map(abbreviate).joined(separator: " · "))
                 .font(.system(size: 10))
-                .foregroundStyle(theme.textSecondary.opacity(0.7))
+                .foregroundStyle(theme.textSecondary)
                 .lineLimit(1).truncationMode(.middle)
                 .frame(maxWidth: 260, alignment: .trailing)
                 // A summary label is short and says nothing once cut ("3…IR"):
@@ -385,7 +387,9 @@ private struct CleanupRowView: View {
         .onTapGesture { if !disabled && row.size.isSelectable { toggle() } }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(row.item.name), \(sizeAccessibility)"
-                            + (share.map { ", \($0) of everything found" } ?? ""))
+                            + (share.map { ", \($0) of everything found" } ?? "")
+                            + (row.item.regenerable ? "" : ", not only a cache"))
+        .accessibilityValue(row.selected ? "checked" : "unchecked")
     }
 
     /// This row's weight against the heaviest one: length and heat say the
@@ -405,7 +409,7 @@ private struct CleanupRowView: View {
             }
         }
         .frame(width: 110, height: 5)
-        .animation(.easeOut(duration: 0.25), value: fraction)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
         .help(share.map { "\(Format.bytes(bytes)) — \($0) of everything found" } ?? "")
         .accessibilityHidden(true)
     }
@@ -442,14 +446,14 @@ private struct CleanupRowView: View {
             Button(action: FullDiskAccess.openSettings) {
                 Label("Needs access", systemImage: "lock.fill")
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Color(hex: 0xE0915A))
+                    .foregroundStyle(theme.warning)
             }
             .buttonStyle(.plain)
             .help("Grant Full Disk Access to measure and clean this location")
         case .blocked(let reason):
             Label("Protected", systemImage: "exclamationmark.shield.fill")
                 .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(Color(hex: 0xE0915A))
+                .foregroundStyle(theme.warning)
                 .help(reason)
         }
     }

@@ -25,10 +25,15 @@ import Foundation
     /// Pump the run loop (to fire the controller's refresh Timer) *and* yield to
     /// the concurrency runtime (to let the enqueued MainActor refresh Task run) so
     /// the controller's scalar stats — `phase`, `dirCount` — actually settle.
-    static func waitForScan(_ c: ScanController, timeout: TimeInterval = 5) async {
+    ///
+    /// Unless `live`, the disk isn't watched: the watcher starts by replaying what
+    /// happened since the scan began, and would refresh the fixture at a moment
+    /// these tests don't choose.
+    static func waitForScan(_ c: ScanController, timeout: TimeInterval = 5, live: Bool = false) async {
+        if !live { c.suspendLiveWatching() }
         let deadline = Date().addingTimeInterval(timeout)
         while c.phase == .scanning && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            pumpMainRunLoop()
             await Task.yield()
         }
     }
@@ -230,10 +235,9 @@ import Foundation
 
         let c = ScanController()
         c.scan(url: root)
-        await Self.waitForScan(c)
+        await Self.waitForScan(c, live: true)
         #expect(c.phase == .finished)
         #expect(!c.diskChanged)
-        #expect(c.dirtyPaths.isEmpty)
         let physBefore = c.root!.aggPhysical.load(ordering: .relaxed)
 
         // External change: a new file appears under `sub`. SPEC-11: it lands in
@@ -242,7 +246,7 @@ import Foundation
         let deadline = Date().addingTimeInterval(10)
         while c.root!.aggPhysical.load(ordering: .relaxed) <= physBefore + 200_000
             && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            pumpMainRunLoop(for: 0.05)
             await Task.yield()
         }
         #expect(c.root!.aggPhysical.load(ordering: .relaxed) > physBefore + 200_000,
@@ -270,7 +274,7 @@ import Foundation
         let deadline = Date().addingTimeInterval(5)
         while files.isEmpty && Date() < deadline {
             await Task.yield()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            pumpMainRunLoop()
             files = c.filesIn(sibling)
         }
         #expect(files.contains { $0.name == ".localized" })   // listed on disk…
@@ -294,7 +298,7 @@ import Foundation
         let deadline = Date().addingTimeInterval(5)
         while files.isEmpty && Date() < deadline {
             await Task.yield()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            pumpMainRunLoop()
             files = c.filesIn(sibling)
         }
         let file = try #require(files.first)

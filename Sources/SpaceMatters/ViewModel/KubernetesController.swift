@@ -18,6 +18,9 @@ final class KubernetesController {
     private(set) var contextName = ""
     private(set) var pvcs: [PVCInfo] = []
     private(set) var pods: [PodInfo] = []
+    /// False until the pods are listed, and for good when the cluster refuses:
+    /// a volume is only "unattached" once every pod had its say.
+    private(set) var podsListed = false
     private(set) var pvs: [PVInfo] = []
     private(set) var usageAvailable = false
     /// Live usage progress: nodes scanned so far / total.
@@ -60,6 +63,10 @@ final class KubernetesController {
         contextName = context
         state = .loading
         pvcs = []; pods = []; pvs = []
+        podsListed = false
+        // Live usage may not exist on this cluster; sizing by it would then
+        // leave an empty map with its picker disabled.
+        metric = .capacity
         selection = nil; expandedNamespaces = []; expandedPods = []
         usageAvailable = false; nodesScanned = 0; nodesTotal = 0
         Task { await streamLoad(context: context, id: id) }
@@ -76,9 +83,10 @@ final class KubernetesController {
         // Tree starts collapsed; the treemap still shows everything.
 
         // 2) Pods — regroup the tree under their pods.
-        let podList = await Task.detached(priority: .userInitiated) { K8sQueries.pods(context: context) }.value
+        let podList = await Task.detached(priority: .userInitiated) { K8sQueries.readablePods(context: context) }.value
         guard id == loadID else { return }
-        pods = podList
+        pods = podList ?? []
+        podsListed = podList != nil
 
         // 3) PVs (reclaimable).
         let pvList = await Task.detached(priority: .userInitiated) { K8sQueries.pvs(context: context) }.value
@@ -261,7 +269,9 @@ final class KubernetesController {
             }
             let unattached = group.pvcs.filter { !shown.contains($0.name) }.sorted { size($0) > size($1) }
             if !unattached.isEmpty {
-                podRows.append((group.ns + "/(unattached)", "(unattached)", unattached, unattached.reduce(Int64(0)) { $0 + size($1) }))
+                podRows.append((
+                    group.ns + "/(unattached)", podsListed ? "(unattached)" : "(pods not listed)",
+                    unattached, unattached.reduce(Int64(0)) { $0 + size($1) }))
             }
 
             let maxPod = max(podRows.map(\.size).max() ?? 1, 1)

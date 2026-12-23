@@ -9,80 +9,97 @@ import Foundation
 @MainActor
 @Suite struct StructuralIntegrityTests {
 
+    /// Whether an operation is still under way when the next event arrives is up
+    /// to the scheduler: on a loaded machine its off-actor work can be over before
+    /// anyone waits for it, and then it never suspends. `attempt` starts from a
+    /// fresh fixture, checks what must hold either way, and returns whether the
+    /// event landed in the middle; it is repeated until one does.
+    private func untilOneLandsInTheMiddle(_ attempt: () async throws -> Bool) async throws {
+        for _ in 0..<50 where try await attempt() { return }
+        Issue.record("no event ever interrupted the operation")
+    }
+
     /// Home pressed while a directory removal is suspended off-actor: the
     /// removal must abort before touching the disk or the (gone) tree, and the
     /// controller must land in a clean splash state.
     @Test func goHomeDuringRemoveAbortsWithoutDeleting() async throws {
-        let root = try NavigationTests.makeFixture()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let c = ScanController()
-        c.scan(url: root)
-        await NavigationTests.waitForScan(c)
+        try await untilOneLandsInTheMiddle {
+            let root = try NavigationTests.makeFixture()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let c = ScanController()
+            c.scan(url: root)
+            await NavigationTests.waitForScan(c)
 
-        let a = try #require(NavigationTests.child(c.root!, "A"))
-        let aPath = root.appendingPathComponent("A").path
+            let a = try #require(NavigationTests.child(c.root!, "A"))
+            let aPath = root.appendingPathComponent("A").path
 
-        // Start the removal as a MainActor child task: it runs up to its first
-        // suspension (the off-actor extension walk), then Home tears the tree
-        // down before it can resume.
-        let removal = Task { await c.remove(directory: a, permanently: true) }
-        await Task.yield()
-        c.goHome()
-        let ok = await removal.value
+            // Start the removal as a MainActor child task: it runs up to its first
+            // suspension (the off-actor extension walk), then Home, queued right
+            // behind, tears the tree down before it can resume.
+            let removal = Task { await c.remove(directory: a, permanently: true) }
+            let home = Task { c.goHome() }
+            let ok = await removal.value
+            await home.value
 
-        #expect(!ok)
-        #expect(FileManager.default.fileExists(atPath: aPath), "the abort must happen before the disk removal")
-        #expect(c.root == nil)
-        #expect(c.phase == .idle)
+            #expect(FileManager.default.fileExists(atPath: aPath) == !ok,
+                    "the abort must happen before the disk removal")
+            #expect(c.root == nil)
+            #expect(c.phase == .idle)
+            return !ok
+        }
     }
 
     /// Rescan pressed while an `invalidate` re-scans a subtree: the invalidate
     /// must abort without corrupting the fresh scan's totals or File-types.
     @Test func rescanDuringInvalidateLeavesFreshScanIntact() async throws {
-        let root = try NavigationTests.makeFixture()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let c = ScanController()
-        c.scan(url: root)
-        await NavigationTests.waitForScan(c)
-        let cleanPhysical = c.totalPhysical
-        let cleanDirs = c.dirCount
+        try await untilOneLandsInTheMiddle {
+            let root = try NavigationTests.makeFixture()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let c = ScanController()
+            c.scan(url: root)
+            await NavigationTests.waitForScan(c)
+            let cleanPhysical = c.totalPhysical
+            let cleanDirs = c.dirCount
 
-        let sub = try #require(NavigationTests.child(c.root!, "A"))
-        let invalidation = Task { await c.invalidate(subtree: sub) }
-        await Task.yield()
-        c.rescan()
-        let ok = await invalidation.value
-        #expect(!ok)
+            let sub = try #require(NavigationTests.child(c.root!, "A"))
+            let invalidation = Task { await c.invalidate(subtree: sub) }
+            let rescan = Task { c.rescan() }
+            let ok = await invalidation.value
+            await rescan.value
 
-        await NavigationTests.waitForScan(c)
-        #expect(c.phase == .finished)
-        // The fresh scan's numbers match the undisturbed first scan exactly —
-        // no leftover subtraction from the aborted invalidate.
-        #expect(c.totalPhysical == cleanPhysical)
-        #expect(c.dirCount == cleanDirs)
+            await NavigationTests.waitForScan(c)
+            #expect(c.phase == .finished)
+            // The fresh scan's numbers match the undisturbed first scan exactly —
+            // no leftover subtraction from the aborted invalidate.
+            #expect(c.totalPhysical == cleanPhysical)
+            #expect(c.dirCount == cleanDirs)
+            return !ok
+        }
     }
 
-    /// While one structural operation is in flight, a second one is refused —
-    /// two concurrent tree surgeries would subtract aggregates from each other.
+    /// While one removal is in flight, a second one is refused — two concurrent
+    /// tree surgeries would subtract aggregates from each other.
     @Test func concurrentStructuralOpsAreExclusive() async throws {
-        let root = try NavigationTests.makeFixture()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let c = ScanController()
-        c.scan(url: root)
-        await NavigationTests.waitForScan(c)
+        try await untilOneLandsInTheMiddle {
+            let root = try NavigationTests.makeFixture()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let c = ScanController()
+            c.scan(url: root)
+            await NavigationTests.waitForScan(c)
 
-        let a = try #require(NavigationTests.child(c.root!, "A"))
-        let sibling = try #require(NavigationTests.child(c.root!, "sibling"))
+            let a = try #require(NavigationTests.child(c.root!, "A"))
+            let sibling = try #require(NavigationTests.child(c.root!, "sibling"))
 
-        let first = Task { await c.remove(directory: a, permanently: true) }
-        await Task.yield() // let it pass its guards and suspend
-        let second = await c.remove(directory: sibling, permanently: true)
-        #expect(!second, "second structural op must be refused while the first is in flight")
-        let firstOK = await first.value
-        #expect(firstOK)
-        // The refused sibling is untouched, on disk and in the tree.
-        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("sibling").path))
-        #expect(NavigationTests.child(c.root!, "sibling") != nil)
+            let first = Task { await c.remove(directory: a, permanently: true) }
+            // Runs once the first has passed its guards and suspended.
+            let second = Task { await c.remove(directory: sibling, permanently: true) }
+            let secondOK = await second.value
+            #expect(await first.value)
+            // Refused, the sibling is untouched, on disk and in the tree.
+            #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("sibling").path) == !secondOK)
+            #expect((NavigationTests.child(c.root!, "sibling") != nil) == !secondOK)
+            return !secondOK
+        }
     }
 
     /// A cancelled scan reports drained only once every worker has exited; after

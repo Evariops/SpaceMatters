@@ -63,4 +63,16 @@ struct NativeCleanerTests {
         #expect(native?.binary == "/Users/x/Library/pnpm/pnpm")
         #expect(native?.arguments == ["store", "prune"])
     }
+
+    /// Installed by npm or Homebrew, pnpm is a script that starts with `env
+    /// node`: under a GUI app's bare PATH it would fail every single time.
+    @Test func pnpmCanFindNodeWithoutAShell() {
+        let native = NativeCleaner.available(for: "pnpm", home: "/Users/x", isExecutable: { _ in true })
+        let path = native?.environment["PATH"]?.split(separator: ":").map(String.init) ?? []
+        #expect(path.contains("/opt/homebrew/bin") && path.contains("/usr/local/bin"))
+
+        // The user's own order wins where there is one, without duplicates.
+        #expect(NativeCleaner.searchPath(home: "/Users/x", inherited: "/me/node/bin:/usr/bin")
+            == "/me/node/bin:/usr/bin:/opt/homebrew/bin:/usr/local/bin:/Users/x/Library/pnpm:/bin:/usr/sbin:/sbin")
+    }
 }

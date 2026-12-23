@@ -235,4 +235,75 @@ import Foundation
         #expect(abs(back.origin.x - p.x) < 1e-6)
         #expect(abs(back.origin.y - p.y) < 1e-6)
     }
+
+    /// The file names drawn for `root`'s own block, when `files` answers `listing`.
+    private func drawnFiles(_ world: TreemapWorld, root: FSNode, listing: [FileTileInfo]) -> [String] {
+        world.build(root: root, visible: world.worldBounds, scale: (sx: 50, sy: 50), needsRegions: false,
+                    files: { node in node === root ? listing : [] })
+            .tiles.compactMap { $0.file?.name }
+    }
+
+    // An empty listing means "not now" (scan running, folder still being read).
+    // Remembering it hid the files for as long as the folder's count held.
+    @Test func emptyListingIsNotRemembered() {
+        let (root, _, _) = makeTree()
+        let world = TreemapWorld()
+        world.sync(root: root, version: 1)
+        #expect(drawnFiles(world, root: root, listing: []).isEmpty)
+        let listing = [FileTileInfo(name: "x.bin", size: 100, extName: ".bin")]
+        #expect(drawnFiles(world, root: root, listing: listing) == ["x.bin"])
+    }
+
+    // One file replaced by another: same count, other content.
+    @Test func listingFollowsTheDataNotTheFileCount() {
+        let (root, _, _) = makeTree()
+        let world = TreemapWorld()
+        world.sync(root: root, version: 1)
+        let old = [FileTileInfo(name: "old.log", size: 90, extName: ".log"),
+                   FileTileInfo(name: "b.bin", size: 10, extName: ".bin")]
+        #expect(drawnFiles(world, root: root, listing: old) == ["old.log", "b.bin"])
+        let new = [FileTileInfo(name: "b.bin", size: 10, extName: ".bin"),
+                   FileTileInfo(name: "new.iso", size: 900, extName: ".iso")]
+        world.sync(root: root, version: 2)
+        #expect(drawnFiles(world, root: root, listing: new) == ["new.iso", "b.bin"])
+    }
+
+    // A deleted folder leaves memory with its whole subtree at the next version.
+    @Test func deletedSubtreeIsReleased() {
+        let (root, a, _) = makeTree()
+        let world = TreemapWorld()
+        weak var gone: FSNode?
+        do {
+            let doomed = FSNode(name: "doomed", parent: a)
+            let inside = FSNode(name: "inside", parent: doomed)
+            inside.aggPhysical.store(400, ordering: .relaxed)
+            doomed.finishScan(children: [inside], filesLogical: 0, filesPhysical: 0, fileCount: 0)
+            doomed.aggPhysical.store(400, ordering: .relaxed)
+            a.finishScan(children: [doomed], filesLogical: 200, filesPhysical: 200, fileCount: 2)
+            gone = inside
+            world.sync(root: root, version: 1)
+            #expect(build(world, root: root).tiles.contains { $0.node === inside })
+            a.removeChild(doomed)
+        }
+        #expect(gone != nil)   // still held by the layout of the version on screen
+        a.aggPhysical.store(200, ordering: .relaxed)
+        root.aggPhysical.store(600, ordering: .relaxed)
+        world.sync(root: root, version: 2)
+        _ = build(world, root: root)
+        let released = gone == nil   // a plain Bool: printing a survivor would read its freed parent
+        #expect(released)
+    }
+
+    // The brightness reference is the biggest tile one can see. A folder painted
+    // under its children is flagged, or the scan root would win every time.
+    @Test func foldersUnderTheirChildrenAreUnderlays() {
+        let (root, a, _) = makeTree()
+        let world = TreemapWorld()
+        world.sync(root: root, version: 1)
+        let tiles = build(world, root: root).tiles
+        #expect(tiles.first { $0.node === root && !$0.isFileBlock }?.isUnderlay == true)
+        let biggest = tiles.filter { !$0.isUnderlay }.max { $0.node.sizeOnDisk < $1.node.sizeOnDisk }
+        #expect(tiles.contains { !$0.isUnderlay && $0.node === a })
+        #expect(biggest?.isFileBlock == true || biggest?.node === a)
+    }
 }

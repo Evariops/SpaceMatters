@@ -5,7 +5,6 @@ import Foundation
 /// SPEC-14 phase 4 — the setup dialog's command. The dialog shows this string
 /// and `apply` runs its arguments, so the two must not drift: a user who copies
 /// the displayed command must get exactly what the button would have done.
-@MainActor
 @Suite struct ClaudeIntegrationTests {
 
     private func plan(executable: String) -> ClaudeIntegration.Plan {
@@ -56,6 +55,107 @@ import Foundation
 
         // A missing tree is drift, not a match — fail towards offering the update.
         #expect(!ClaudeIntegration.treesMatch(shipped, base.appendingPathComponent("absent")))
+    }
+
+    // MARK: Applying a plan
+
+    /// A home with the shipped skill, a skills folder, and a stand-in for the
+    /// CLI that logs what it is asked and refuses to add a server twice.
+    private struct Sandbox {
+        let base: URL
+        var shipped: URL { base.appendingPathComponent("bundle/space") }
+        var skill: URL { base.appendingPathComponent("home/skills/space") }
+        var bin: URL { base.appendingPathComponent("trash") }
+        var cli: URL { base.appendingPathComponent("claude") }
+        var log: URL { base.appendingPathComponent("calls.log") }
+
+        init() throws {
+            let fm = FileManager.default
+            base = fm.temporaryDirectory.appendingPathComponent("setup-\(UUID().uuidString)")
+            try fm.createDirectory(at: shipped, withIntermediateDirectories: true)
+            try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+            try "SpaceMatters v2".write(to: shipped.appendingPathComponent("SKILL.md"),
+                                        atomically: true, encoding: .utf8)
+            try "#!/bin/sh\necho \"$@\" >> '\(log.path)'\n".write(to: cli, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        }
+
+        func install(_ text: String) throws {
+            try FileManager.default.createDirectory(at: skill, withIntermediateDirectories: true)
+            try text.write(to: skill.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        }
+
+        func plan(source: URL? = nil, installed: Bool, outdated: Bool) -> ClaudeIntegration.Plan {
+            ClaudeIntegration.Plan(
+                cliPath: cli.path, skillSource: source ?? shipped, skillDestination: skill,
+                skillAlreadyInstalled: installed, skillOutdated: outdated,
+                executablePath: "/Applications/SpaceMatters.app/Contents/MacOS/SpaceMatters")
+        }
+
+        func discard(_ url: URL) throws {
+            try FileManager.default.moveItem(at: url, to: bin.appendingPathComponent(url.lastPathComponent))
+        }
+
+        func text(_ url: URL) -> String? {
+            try? String(contentsOf: url.appendingPathComponent("SKILL.md"), encoding: .utf8)
+        }
+        var calls: String? { try? String(contentsOf: log, encoding: .utf8) }
+    }
+
+    /// Updating the skill used to run `mcp add` again, which the CLI refuses for
+    /// a server it already has: the update worked and was reported as a failure.
+    @Test func updatingTheSkillDoesNotRegisterTwice() throws {
+        let box = try Sandbox()
+        defer { try? FileManager.default.removeItem(at: box.base) }
+        try box.install("SpaceMatters v1, with notes of my own")
+
+        let outcome = ClaudeIntegration.apply(
+            box.plan(installed: true, outdated: true), isRegistered: { true }, discard: box.discard)
+
+        #expect(outcome == .done(.alreadyThere))
+        #expect(box.calls == nil)
+        #expect(box.text(box.skill) == "SpaceMatters v2")
+        // What it replaced can still be read.
+        #expect(box.text(box.bin.appendingPathComponent("space")) == "SpaceMatters v1, with notes of my own")
+    }
+
+    @Test func aFirstSetUpInstallsAndRegisters() throws {
+        let box = try Sandbox()
+        defer { try? FileManager.default.removeItem(at: box.base) }
+
+        let outcome = ClaudeIntegration.apply(
+            box.plan(installed: false, outdated: false), isRegistered: { false }, discard: box.discard)
+
+        #expect(outcome == .done(.added))
+        #expect(box.text(box.skill) == "SpaceMatters v2")
+        #expect(box.calls?.hasPrefix("mcp add -s user spacematters -- /Applications/") == true)
+    }
+
+    /// A copy that cannot complete must cost nothing: the installed skill was
+    /// erased first, and lost when the copy then failed.
+    @Test func aFailedCopyLeavesTheInstalledSkillAlone() throws {
+        let box = try Sandbox()
+        defer { try? FileManager.default.removeItem(at: box.base) }
+        try box.install("SpaceMatters v1")
+
+        let outcome = ClaudeIntegration.apply(
+            box.plan(source: box.base.appendingPathComponent("nowhere"), installed: true, outdated: true),
+            isRegistered: { true }, discard: box.discard)
+
+        guard case .failed = outcome else { Issue.record("a missing source must be reported"); return }
+        #expect(box.text(box.skill) == "SpaceMatters v1")
+        let left = try FileManager.default.contentsOfDirectory(
+            atPath: box.skill.deletingLastPathComponent().path)
+        #expect(left == ["space"])
+    }
+
+    /// "space" is an ordinary name for a skill, and the folder is the user's.
+    @Test func aSkillThatIsNotOursIsRecognised() throws {
+        let box = try Sandbox()
+        defer { try? FileManager.default.removeItem(at: box.base) }
+        try box.install("---\nname: space\ndescription: Facts about the solar system\n---")
+        #expect(!ClaudeIntegration.isOurs(box.skill))
+        #expect(ClaudeIntegration.isOurs(box.shipped))
     }
 
     @Test func theCommandRegistersAtUserScope() {

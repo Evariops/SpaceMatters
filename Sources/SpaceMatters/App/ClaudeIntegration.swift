@@ -11,10 +11,12 @@ import AppKit
 /// Registration goes through `claude mcp add` rather than editing the CLI's own
 /// config file: that file is the CLI's business, its shape can change, and a
 /// GUI app rewriting it is how someone loses their MCP setup.
-@MainActor
+///
+/// Not tied to the main actor: `apply` waits for the CLI, which can take as long
+/// as it likes, and `isRegistered` reads a file that can weigh megabytes.
 enum ClaudeIntegration {
 
-    nonisolated static let serverName = "spacematters"
+    static let serverName = "spacematters"
 
     struct Plan {
         /// `nil` when the CLI could not be found — the skill can still be
@@ -32,7 +34,13 @@ enum ClaudeIntegration {
         /// — the model keeps answering confidently from advice we already knew
         /// was wrong.
         var skillOutdated: Bool
+        /// What sits at the destination never came from this app. "space" is an
+        /// ordinary name for a skill, and the folder belongs to the user.
+        var skillIsForeign = false
         var executablePath: String
+
+        /// Whether applying this plan writes the skill at all.
+        var writesSkill: Bool { skillSource != nil && (!skillAlreadyInstalled || skillOutdated) }
 
         var registerCommand: String {
             "claude mcp add -s user \(serverName) -- \"\(executablePath)\" --mcp"
@@ -61,6 +69,7 @@ enum ClaudeIntegration {
             skillOutdated: installed && source.map {
                 !treesMatch($0, destination)
             } ?? false,
+            skillIsForeign: installed && !isOurs(destination),
             executablePath: Bundle.main.executablePath ?? CommandLine.arguments[0])
     }
 
@@ -92,6 +101,14 @@ enum ClaudeIntegration {
         return left == right
     }
 
+    /// Whether an installed skill is one of our versions, however old: each has
+    /// named the server it works with.
+    static func isOurs(_ skill: URL) -> Bool {
+        guard let text = try? String(contentsOf: skill.appendingPathComponent("SKILL.md"), encoding: .utf8)
+        else { return false }
+        return text.lowercased().contains(serverName)
+    }
+
     /// Is the server registered at user scope?
     ///
     /// Read from the config rather than asked of `claude mcp list`: that command
@@ -100,7 +117,7 @@ enum ClaudeIntegration {
     /// local entry. Reading is also safe in a way writing is not — registration
     /// still goes through the CLI, because that is the half that must survive a
     /// format change.
-    nonisolated static func isRegistered() -> Bool {
+    static func isRegistered() -> Bool {
         let path = NSHomeDirectory() + "/.claude.json"
         guard let data = FileManager.default.contents(atPath: path),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -110,27 +127,36 @@ enum ClaudeIntegration {
 
     // MARK: Doing it
 
-    enum Outcome {
-        case done(registered: Bool)
+    enum Registration: Equatable {
+        case added
+        /// Already there: adding it again is an error for the CLI.
+        case alreadyThere
+        /// No CLI to ask: the command is shown for the user to run.
+        case leftToUser
+    }
+
+    enum Outcome: Equatable {
+        case done(Registration)
         case failed(String)
     }
 
-    static func apply(_ plan: Plan) -> Outcome {
-        if let source = plan.skillSource {
+    /// Blocking: call it off the main actor. The last two parameters exist for
+    /// tests, which must touch neither the user's config nor their Trash.
+    static func apply(
+        _ plan: Plan,
+        isRegistered: () -> Bool = { ClaudeIntegration.isRegistered() },
+        discard: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+    ) -> Outcome {
+        if plan.writesSkill, let source = plan.skillSource {
             do {
-                let fm = FileManager.default
-                try fm.createDirectory(at: plan.skillDestination.deletingLastPathComponent(),
-                                       withIntermediateDirectories: true)
-                if fm.fileExists(atPath: plan.skillDestination.path) {
-                    try fm.removeItem(at: plan.skillDestination)
-                }
-                try fm.copyItem(at: source, to: plan.skillDestination)
+                try installSkill(from: source, to: plan.skillDestination, discard: discard)
             } catch {
                 return .failed("Could not install the skill: \(error.localizedDescription)")
             }
         }
 
-        guard let cli = plan.cliPath else { return .done(registered: false) }
+        if isRegistered() { return .done(.alreadyThere) }
+        guard let cli = plan.cliPath else { return .done(.leftToUser) }
         let result = ProcessRunner.runSync(
             cli, ["mcp", "add", "-s", "user", serverName, "--", plan.executablePath, "--mcp"],
             timeout: 30)
@@ -144,6 +170,27 @@ enum ClaudeIntegration {
             return .failed("The skill is installed, but registering the server failed:\n\n\(detail)"
                 + "\n\nRun this yourself to see more:\n    \(plan.registerCommand)")
         }
-        return .done(registered: true)
+        return .done(.added)
+    }
+
+    /// Copy beside, then swap: a copy that fails half-way (disk full, a volume
+    /// that goes away) leaves the installed skill as it was. What it replaces is
+    /// handed to `discard`, never erased — it may be hand-edited, or not ours.
+    private static func installSkill(from source: URL, to destination: URL,
+                                     discard: (URL) throws -> Void) throws {
+        let fm = FileManager.default
+        let parent = destination.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let staged = parent.appendingPathComponent(".\(destination.lastPathComponent)-\(UUID().uuidString)")
+        do {
+            try fm.copyItem(at: source, to: staged)
+            // Not `fileExists`, which follows links: one that leads nowhere
+            // would still be in the way.
+            if (try? fm.attributesOfItem(atPath: destination.path)) != nil { try discard(destination) }
+            try fm.moveItem(at: staged, to: destination)
+        } catch {
+            try? fm.removeItem(at: staged)
+            throw error
+        }
     }
 }

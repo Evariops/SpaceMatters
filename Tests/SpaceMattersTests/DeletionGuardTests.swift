@@ -46,7 +46,7 @@ import Foundation
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if let hit = c.root.flatMap({ NavigationTests.child($0, name) }) { return hit }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            pumpMainRunLoop()
             await Task.yield()
         }
         return nil

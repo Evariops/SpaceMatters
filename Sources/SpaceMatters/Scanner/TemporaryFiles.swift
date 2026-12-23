@@ -28,7 +28,10 @@ import Foundation
 ///   only: its mtime moves whenever an entry is removed, and the nightly
 ///   cleaner removing old files would otherwise make every folder it thinned
 ///   look busy — the same reason the scanner leaves directory mtimes out of
-///   `newestMTime`;
+///   `newestMTime`. *Read* times are not consulted, unlike the nightly
+///   cleaner's `-atime`: by default macOS skips most of their updates, so an
+///   old one would prove nothing. A leftover something still reads can thus be
+///   offered, which is why this row is never swept up by select-all;
 /// - **legibility** — a directory the walk cannot read entirely, or one with a
 ///   filesystem mounted inside, cannot be vouched for, so it is not offered;
 /// - **names** — hidden entries (`.X11-unix`, the .NET runtime's named

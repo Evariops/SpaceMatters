@@ -17,17 +17,20 @@ final class MCPSocketServer: @unchecked Sendable {
     }
 
     private let server: MCPServer
+    private let path: String
     private var listenFD: Int32 = -1
     private var thread: Thread?
     private var stopping = false
 
-    init(source: any MCPScanSource) {
+    /// `path` is a parameter for tests only: the default is the rendezvous every
+    /// client knows, and a test that bound it would take it from a running app.
+    init(source: any MCPScanSource, path: String = MCPSocketServer.socketPath) {
         self.server = MCPServer(source: source)
+        self.path = path
     }
 
     func start() {
         guard listenFD < 0 else { return }
-        let path = Self.socketPath
         try? FileManager.default.createDirectory(
             atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         // A socket file left behind by a crash would make bind() fail forever.
@@ -54,12 +57,16 @@ final class MCPSocketServer: @unchecked Sendable {
         guard bound == 0 else {
             NSLog("[SpaceMatters] MCP socket bind failed: %d", errno); close(fd); return
         }
+        // Owner-only: this hands out a full map of the user's disk. Before
+        // `listen`, so there is no moment when someone else could connect.
+        chmod(path, 0o600)
+        // Here, not on each connection: they inherit it, and on one whose client
+        // has already left macOS refuses the option — just when it is needed.
+        Self.surviveHangUps(fd)
         guard listen(fd, 16) == 0 else {
             NSLog("[SpaceMatters] MCP socket listen failed: %d", errno); close(fd); return
         }
         NSLog("[SpaceMatters] MCP socket listening at %@", path)
-        // Owner-only: this hands out a full map of the user's disk.
-        chmod(path, 0o600)
 
         listenFD = fd
         let thread = Thread { [weak self] in self?.acceptLoop(fd) }
@@ -72,7 +79,15 @@ final class MCPSocketServer: @unchecked Sendable {
     func stop() {
         stopping = true
         if listenFD >= 0 { close(listenFD); listenFD = -1 }
-        unlink(Self.socketPath)
+        unlink(path)
+    }
+
+    /// A peer that leaves while we write to it must cost us its session, not the
+    /// process: writing to a closed socket raises SIGPIPE, whose default action
+    /// is to terminate — here, the whole app. With this the write returns EPIPE.
+    static func surviveHangUps(_ fd: Int32) {
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
     }
 
     private func acceptLoop(_ fd: Int32) {
@@ -115,6 +130,7 @@ final class MCPSocketServer: @unchecked Sendable {
     /// Fills a `sockaddr_un` and connects. Shared with the relay so the two can
     /// never disagree about how the address is built.
     static func connectSocket(_ fd: Int32, to path: String) -> Int32 {
+        surviveHangUps(fd)
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)
@@ -142,8 +158,7 @@ final class MCPSocketServer: @unchecked Sendable {
             while let newline = pending.firstIndex(of: 0x0A) {
                 let line = String(decoding: pending[..<newline], as: UTF8.self)
                 pending.removeSubrange(...newline)
-                guard let request = JSONRPC.parse(line: line) else { continue }
-                guard let response = server.respond(to: request) else { continue }
+                guard let response = server.respond(toLine: line) else { continue }
                 guard let data = try? JSONSerialization.data(
                     withJSONObject: response, options: [.withoutEscapingSlashes]) else { continue }
                 var out = data
