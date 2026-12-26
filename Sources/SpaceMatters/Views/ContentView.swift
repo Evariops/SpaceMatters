@@ -638,8 +638,12 @@ private struct EmptyState: View {
     @State private var kubeContexts: [K8sContext] = []
     @State private var showingRemote = false
 
+    /// Cards widen with the text and never narrow with it: their margins don't
+    /// shrink, and would take the room from the figures.
+    private func cardWidth(_ points: CGFloat) -> CGFloat { max(points, theme.scaled(points)) }
+
     private var columns: [GridItem] {
-        [GridItem(.adaptive(minimum: theme.scaled(230), maximum: theme.scaled(320)), spacing: 14)]
+        [GridItem(.adaptive(minimum: cardWidth(230), maximum: cardWidth(320)), spacing: 14)]
     }
     /// The disks row uses fixed columns so the cleanup card can be pinned to
     /// the rightmost one whatever the volume count.
@@ -673,7 +677,7 @@ private struct EmptyState: View {
                         ForEach(0..<pad, id: \.self) { _ in Color.clear }
                         CleanupCard(theme: theme) { app.analyzeCleanup() }
                     }
-                    .frame(maxWidth: theme.scaled(780))
+                    .frame(maxWidth: cardWidth(780))
                 }
 
                 if !vms.isEmpty {
@@ -756,7 +760,7 @@ private struct EmptyState: View {
                 .textCase(.uppercase)
             content()
         }
-        .frame(maxWidth: theme.scaled(780))
+        .frame(maxWidth: cardWidth(780))
     }
 
     private func reload() {
@@ -821,7 +825,7 @@ private struct VolumeCard: View {
             .font(theme.font(10).monospacedDigit())
         }
         .padding(14)
-        .frame(height: theme.scaled(splashCardHeight), alignment: .top)
+        .frame(height: splashCardHeight(theme), alignment: .top)
         .background(
             RoundedRectangle(cornerRadius: 12)
                 .fill(theme.panelBackground)
@@ -839,8 +843,10 @@ private struct VolumeCard: View {
 
 /// Shared height of the disk-row splash cards (`VolumeCard`, `CleanupCard`):
 /// the volume stats line can wrap to two lines, so a fixed frame is the only
-/// way to keep the row's cards strictly the same size.
-private let splashCardHeight: CGFloat = 116
+/// way to keep the row's cards strictly the same size. 116 pt at actual size, of
+/// which 50 are margins and gaps: scaled along, they would cost small sizes the
+/// second line.
+private func splashCardHeight(_ theme: Theme) -> CGFloat { 50 + theme.scaled(66) }
 
 /// Splash card for the Low-Hanging Fruits mode: known-safe cleanup (Trash and
 /// well-known dev caches). Mirrors `VolumeCard`'s three-row layout so it lines
@@ -894,7 +900,7 @@ private struct CleanupCard: View {
             .font(theme.font(10).monospacedDigit())
         }
         .padding(14)
-        .frame(height: theme.scaled(splashCardHeight), alignment: .top)
+        .frame(height: splashCardHeight(theme), alignment: .top)
         .background(RoundedRectangle(cornerRadius: 12).fill(theme.panelBackground))
         .overlay(RoundedRectangle(cornerRadius: 12)
             .strokeBorder(hovering ? theme.accent : theme.separator, lineWidth: hovering ? 2 : 1))
@@ -985,8 +991,9 @@ private struct RemoteScanSheet: View {
 
             HStack {
                 Spacer()
-                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
-                Button("Scan") {
+                Button(action: cancel) { Text("Cancel").font(theme.font(13)) }
+                    .keyboardShortcut(.cancelAction)
+                Button {
                     scan(SSHTarget(
                         user: user.trimmingCharacters(in: .whitespaces),
                         host: host.trimmingCharacters(in: .whitespaces),
@@ -994,10 +1001,13 @@ private struct RemoteScanSheet: View {
                         path: path.isEmpty ? "/" : path,
                         identityFile: identity.isEmpty ? nil : (identity as NSString).expandingTildeInPath,
                         useSudo: useSudo))
+                } label: {
+                    Text("Scan").font(theme.font(13))
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(!canScan)
             }
+            .controlSize(.regular)
         }
         .font(theme.font(13)).controlSize(theme.controlSize)
         .padding(20)
