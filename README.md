@@ -10,6 +10,8 @@ A space usage visualizer for Disks, VMs, Kubernetes and even ssh. It scans fast,
 
 Pick a disk, a cluster, a VM, and SpaceMatters maps everything inside it as a squarified treemap, next to a directory outline sorted by size and a breakdown by file type. The view fills in live during the scan instead of appearing at the end, and keeps up afterwards: what changes on the disk is rescanned on its own. Sizes are what files occupy on the disk; when a file claims far more than it occupies, as VM images do, both figures are shown.
 
+The map moves like one: scroll or drag to pan, pinch or turn the wheel to zoom, double-click a folder to dive in. The **Go** menu has Back (`⌘[`, or its equivalent on your keyboard) and Zoom Out (`⌘↑`), and `Esc` clears the selection.
+
 Text too small, or too large? `⌘+` and `⌘−` resize the interface, `⌘0` puts it back.
 
 ## Beyond the local disk

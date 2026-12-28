@@ -1,1134 +1,561 @@
 import SwiftUI
 import AppKit
-import Metal
 import QuartzCore
 
-/// Treemap view. The map itself is drawn by a plain AppKit `NSView`
-/// (`TreemapNSView`) rather than a SwiftUI `Canvas`, so a window resize is driven
-/// straight by AppKit — `setFrameSize` → camera update → redraw — with **no**
-/// SwiftUI recompute / reconcile / display-list trip per frame. Profiling showed
-/// that per-frame SwiftUI machinery, not the drawing, was the resize bottleneck.
-///
-/// SPEC-10: the tiles live in a persistent *world* (`TreemapWorld`) and the view
-/// looks at it through a camera. Resize, pan and zoom are camera moves (no
-/// relayout); navigation is map-like (scroll to pan, pinch/wheel to zoom, double
-/// click to dive); detail follows the camera (projected-size LOD); and every
+/// Treemap view (SPEC-10). The tiles live in a persistent *world* (`TreemapWorld`)
+/// and the view looks at it through a camera. Resize, pan and zoom are camera moves
+/// (no relayout); navigation is map-like (scroll or drag to pan, pinch/wheel to zoom,
+/// double click to dive); detail follows the camera (projected-size LOD); and every
 /// structural change of the world is morph-animated instead of teleporting.
-///
-/// This thin SwiftUI wrapper only: (1) reads the controller's observable inputs so
-/// SwiftUI calls `updateNSView` when they change, (2) hosts the hover-label overlay
-/// (interaction chrome, not perf-critical), and (3) carries accessibility.
 struct TreemapView: View {
-    @Bindable var controller: ScanController
+    let controller: ScanController
     /// Shows why a Move to Trash asked from the map removed nothing.
     let reportError: (String) -> Void
-    @Environment(\.theme) private var theme
-    /// Hover lives in its own observable box so a mouse move only re-evaluates
-    /// the pill overlay — not this whole body (which would re-diff the
-    /// representable's inputs and recompute the a11y summary per event).
-    @State private var hoverModel = HoverModel()
-
-    /// The one GPU renderer, built once per process and shared across view
-    /// recreations (the shader is compiled at launch — see `TreemapMetalRenderer`).
-    /// `nil` means Metal is genuinely unusable here (no device, or the runtime
-    /// shader compile failed): the treemap then shows an explicit failure state
-    /// instead of silently degrading — a failure that shows beats one that hides.
-    private static let sharedRenderer = TreemapMetalRenderer()
 
     var body: some View {
-        if let renderer = Self.sharedRenderer {
-            // Reading these establishes SwiftUI observation: when any changes, `body`
-            // re-evaluates → the representable is recreated → `updateNSView` runs. A
-            // resize is NOT observed here (no GeometryReader) — AppKit drives it.
-            TreemapRepresentable(
-                renderer: renderer,
-                controller: controller,
-                theme: theme,
-                version: controller.version,
-                zoomRoot: controller.zoomRoot,
-                zoomRequestID: controller.zoomRequestID,
-                selection: controller.selection,
-                selectedExt: controller.selectedExt,
-                searchMatchIDs: controller.searchMatchIDs,
-                highlightVersion: controller.highlightVersion,
-                verdictVersion: controller.verdictVersion,
-                isDark: theme.isDark,
-                onHover: { [hoverModel] in hoverModel.info = $0 },
-                reportError: reportError
-            )
-            .overlay(alignment: .bottomLeading) {
-                HoverPill(model: hoverModel)
+        if let renderer = TreemapMetalRenderer.shared {
+            MapSurface(controller: controller, label: "Treemap", reportError: reportError) {
+                TreemapNSView(renderer: renderer)
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Treemap")
-            .accessibilityValue(mapAccessibilitySummary(controller))
         } else {
             MapUnavailableView()
         }
     }
 }
 
-/// Bridges the AppKit `TreemapNSView` into SwiftUI. `updateNSView` pushes the
-/// current observable inputs; the NSView decides what that implies (world sync,
-/// camera navigation, or a cheap overlay/dimming redraw).
-private struct TreemapRepresentable: NSViewRepresentable {
-    let renderer: TreemapMetalRenderer
-    let controller: ScanController
-    let theme: Theme
-    let version: UInt64
-    let zoomRoot: FSNode?
-    let zoomRequestID: Int
-    let selection: FSNode?
-    let selectedExt: ExtKey?
-    let searchMatchIDs: Set<ObjectIdentifier>
-    let highlightVersion: Int
-    let verdictVersion: Int
-    let isDark: Bool
-    let onHover: (HoverInfo?) -> Void
-    let reportError: (String) -> Void
-
-    func makeNSView(context: Context) -> TreemapNSView {
-        let view = TreemapNSView(renderer: renderer)
-        view.onHover = onHover
-        view.reportError = reportError
-        view.apply(controller: controller, theme: theme, version: version, zoomRoot: zoomRoot,
-                   zoomRequestID: zoomRequestID, selection: selection,
-                   selectedExt: selectedExt, searchMatchIDs: searchMatchIDs,
-                   highlightVersion: highlightVersion, verdictVersion: verdictVersion)
-        return view
-    }
-
-    func updateNSView(_ view: TreemapNSView, context: Context) {
-        view.onHover = onHover
-        view.reportError = reportError
-        view.apply(controller: controller, theme: theme, version: version, zoomRoot: zoomRoot,
-                   zoomRequestID: zoomRequestID, selection: selection,
-                   selectedExt: selectedExt, searchMatchIDs: searchMatchIDs,
-                   highlightVersion: highlightVersion, verdictVersion: verdictVersion)
-    }
-}
-
-/// The drawn treemap: an AppKit view AppKit resizes directly. Tiles live in the
-/// persistent `TreemapWorld` and are rendered by the GPU into the view's backing
-/// `CAMetalLayer` through a camera; the hover outline + selection spotlight live
-/// in a CG overlay layer that follows the camera. A camera move (resize, pan,
-/// zoom) re-renders with a new matrix — no layout, no instance packing, no
-/// allocation. The draw list rebuilds only when the camera leaves the built
-/// margin, crosses an LOD threshold, or the data changes — and structural
-/// changes morph instead of jumping.
-final class TreemapNSView: NSView, CALayerDelegate {
-    var onHover: ((HoverInfo?) -> Void)?
-    var reportError: ((String) -> Void)?
-
-    // Inputs (mirrored from SwiftUI via `apply`).
-    private var controller: ScanController?
-    private var theme = Theme(isDark: true)
-    private var version: UInt64 = .max
-    private var zoomRoot: FSNode?
-    private var zoomRequestID: Int = .min
-    private var selection: FSNode?
-    private var selectedExt: ExtKey?
-    private var searchMatchIDs: Set<ObjectIdentifier> = []
-    private var highlightVersion: Int = .min
-    private var verdictVersion: Int = .min
-    private var isDark = true
-
-    // The world and the camera (SPEC-10).
-    private let world = TreemapWorld()
-    private var camera = WorldCamera(rect: .zero)
-    /// Camera glued to the world bounds: a resize re-fits instead of preserving scale.
-    private var fitMode = true
-    private var scanRoot: FSNode?
-
-    // Draw list (world coordinates) & GPU instances (camera-rebased floats).
-    private var tiles: [TreemapWorld.Tile] = []
-    private var regions: [ObjectIdentifier: CGRect] = [:]
-    private var regionsBuilt = false
-    private var instances: [TileInstance] = []
-    private var rebaseOrigin = CGPoint.zero
-    /// World rect the current build covers (visible + margin) and its scale — the
-    /// camera can roam inside without a rebuild.
-    private var builtRect = CGRect.zero
-    private var builtScale: (sx: CGFloat, sy: CGFloat) = (1, 1)
-    /// Morph pairing state, keyed by tile identity, in world coordinates.
-    /// `lastTargets` is where the previous build put each tile; `lastPrevs` is what
-    /// that build was morphing *from* — so a rebuild landing mid-morph can start
-    /// from the state actually displayed (lerp of the two at `morphT`), not snap.
-    private struct TileState {
-        var rect: CGRect
-        var color: SIMD4<Float>
-    }
-    private var lastTargets: [TreemapWorld.TileKey: TileState] = [:]
-    private var lastPrevs: [TreemapWorld.TileKey: TileState] = [:]
-    private var hovered: TreemapWorld.Tile?
-    /// What the pill shows now, so a refresh that changes nothing stays silent.
-    private var shownHover: HoverInfo?
-    private var hoverRefreshScheduled = false
-
-    // Morph clock (structural transitions) + camera animation (navigation fits).
-    private var animLink: CADisplayLink?
-    private var morphStart: CFTimeInterval = -1
-    private var morphT: Float = 1
-    private static let morphDuration: CFTimeInterval = 0.22
-    private var camFrom = CGRect.zero
-    private var camTo = CGRect.zero
-    private var camStart: CFTimeInterval = -1
-    private var camAnimating = false
-    private static let camDuration: CFTimeInterval = 0.5
-
-    /// Debounced camera-settle work: derive the focused folder for the breadcrumb.
-    private var focusWork: DispatchWorkItem?
-    /// One-shot follow-up when a file listing was still loading during a build.
-    private var fileRetryScheduled = false
-    private var fileAttempts: [ObjectIdentifier: Int] = [:]
-    /// One-shot follow-up when a present dropped (dry drawable pool).
-    private var presentRetryScheduled = false
-
-    // Layers.
-    private let metalLayer: CAMetalLayer
+/// The drawn treemap: tiles from the persistent `TreemapWorld`, rendered by the GPU
+/// through the camera of `MapNSView`.
+final class TreemapNSView: MapNSView {
     private let renderer: TreemapMetalRenderer
-    private let overlayLayer = CALayer()
+    private let world = TreemapWorld()
 
-    // MARK: Caches (persist across rebuilds)
+    /// A draw list (world coordinates) and its GPU twin (floats, relative to `origin`
+    /// so that they stay precise at any zoom).
+    private struct Drawing {
+        var tiles: [TreemapWorld.Tile] = []
+        var looks: [MapLook] = []
+        var instances: [TileInstance] = []
+        var origin = CGPoint.zero
+        /// The viewport it was made for; it covers a margin around it (`reach`).
+        var view = CGRect.zero
+        var reach = CGRect.zero
+        var scale: (sx: CGFloat, sy: CGFloat) = (1, 1)
+        /// Brightness follows size relative to the biggest tile in view.
+        var gain = 1.0
+    }
+    private var drawing = Drawing()
+    /// Where each tile of `drawing` comes from, while it morphs.
+    private var previous: [TileInstance]?
+    /// The gain `drawing` fades from.
+    private var previousGain: Double?
+    /// What the flight under way lands on.
+    private var arrival: Drawing?
+    /// What the coordinates of the tiles on the GPU are relative to.
+    private var uploadOrigin = CGPoint.zero
 
-    private static let brightnessBuckets = 256
-    private let paletteCount = Theme.paletteHues.count
-    private var hueIndexCache: [ObjectIdentifier: Int] = [:]
-    private var colorLUT: [SIMD4<Float>?] = []
-    private var colorKey: ColorKey?
-    private var sizeScratch: [Int64] = []
+    /// The folder the map is on: what the camera follows when the map moves.
+    private struct Focus {
+        let node: FSNode
+        let depth: Int
+        /// Where it is, or the first folder above it that has a place on the map.
+        let rect: CGRect
+    }
+    private var focus: Focus?
+    /// The camera was moved by hand since `focus` was worked out.
+    private var isFocusStale = false
+    /// Debounced camera-settle work: tell the breadcrumb.
+    private var focusWork: DispatchWorkItem?
 
-    // Theme-derived CGColors for the overlay (rebuilt on theme change).
-    private var backgroundCG = CGColor(gray: 0, alpha: 1)
-    private var accentShadowCG = CGColor(gray: 0.3, alpha: 0.9)
-    // Theme-derived sRGB components for the Metal clear + border uniform.
-    private var backgroundComps = SIMD4<Float>(0, 0, 0, 1)
-    private var borderComps = SIMD4<Float>(0, 0, 0, 0.45)
-    private static let spotlightDimCG = CGColor(gray: 0, alpha: 0.5)
-    private static let blackBorderCG = CGColor(gray: 0, alpha: 0.85)
-    private static let whiteCG = CGColor(gray: 1, alpha: 1)
-    private static let hoverCG = CGColor(gray: 1, alpha: 0.95)
-
-    private struct ColorKey: Equatable { let isDark: Bool; let version: UInt64 }
-
-    /// Aspect drift (window vs world) beyond which the end of a live resize
-    /// re-bakes the world at the new aspect (animated). Below it, the bounded
-    /// stretch is kept — decisions stay put.
+    private static let morphDuration: CFTimeInterval = 0.22
+    private static let flightDuration: CFTimeInterval = 0.5
+    /// Aspect drift (view vs world) beyond which the world is laid out again at the
+    /// aspect of the view. Below it, the bounded stretch is kept — decisions stay put.
     private static let aspectHysteresis: CGFloat = 0.10
 
-    // MARK: Setup
+    private var backgroundComps = SIMD4<Float>(0, 0, 0, 1)
+    private var borderComps = SIMD4<Float>(0, 0, 0, 0.45)
 
     init(renderer: TreemapMetalRenderer) {
         self.renderer = renderer
-        let ml = CAMetalLayer()
-        ml.device = renderer.device
-        ml.pixelFormat = .bgra8Unorm            // non-sRGB: tile colours are already sRGB-encoded (`tileColor`)
-        ml.framebufferOnly = true
-        ml.isOpaque = true
-        // `presentsWithTransaction` is turned on only while resizing (see
-        // viewWillStartLiveResize / setFrameSize): the synchronous commit +
-        // waitUntilScheduled it implies must not tax every ordinary frame.
-        ml.presentsWithTransaction = false
-        ml.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-        self.metalLayer = ml
-        super.init(frame: .zero)
-        wantsLayer = true
-        // The CAMetalLayer is the view's *backing* layer (see makeBackingLayer), so
-        // AppKit resizes it in lockstep with the view — no sublayer-frame lag / black
-        // bands during a live drag. The overlay is a sublayer above it. AppKit must not
-        // try to CG-redraw the metal layer, so its content-redraw policy is `.never`.
-        layerContentsRedrawPolicy = .never
-        layer?.masksToBounds = true
-
-        overlayLayer.delegate = self
-        overlayLayer.needsDisplayOnBoundsChange = true
-        overlayLayer.contentsScale = 2
-        overlayLayer.frame = bounds
-        layer?.addSublayer(overlayLayer)
-
-        rebuildThemeColors()   // seed background/border (CG + Metal comps) from the default theme
-    }
-
-    /// Hand AppKit the `CAMetalLayer` as the backing layer, so it's resized in
-    /// lockstep with the view — the fix for resize lag / black bands.
-    override func makeBackingLayer() -> CALayer {
-        metalLayer
+        super.init(device: renderer.device)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        guard !inLiveResize else { return }   // don't fight the live-resize scale-down
-        setScale(window?.backingScaleFactor ?? 2)
+    override func themeChanged(_ theme: Theme) {
+        layer?.backgroundColor = NSColor(theme.treemapBackground).cgColor
+        overlay.setAccent(NSColor(theme.accent).withAlphaComponent(0.9).cgColor)
+        backgroundComps = MapColors.components(theme.treemapBackground)
+        borderComps = MapColors.components(theme.treemapBorder)
     }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        guard let window else { cancelAnimations(); return }   // break the CADisplayLink → self cycle on teardown
-        // (Re)attached — e.g. after a map-mode switch: size the drawable for
-        // this screen and present. Presenting while detached drains the
-        // drawable pool (frames go to an uncomposited layer) and used to leave
-        // the map black for seconds after a switch.
-        setScale(window.backingScaleFactor)
-    }
+    // MARK: Camera
 
-    private func setScale(_ scale: CGFloat) {
-        metalLayer.contentsScale = scale
-        updateDrawableSize()
-        presentTiles()
-        overlayLayer.contentsScale = scale
-        overlayLayer.setNeedsDisplay()
-    }
+    override var wholeView: CGRect { world.worldBounds }
 
-    /// Size the drawable to the view exactly. (A pooled drawable + `contentsRect`
-    /// crop was tried per SPEC-10 §3.6 to avoid per-frame IOSurface reallocation
-    /// during a drag, but the crop mapping produced black bands — reverted; with
-    /// resize now being camera-only, the realloc is the only remaining cost.)
-    private func updateDrawableSize() {
-        let scale = metalLayer.contentsScale
-        metalLayer.drawableSize = CGSize(width: max(bounds.width * scale, 1),
-                                         height: max(bounds.height * scale, 1))
-    }
+    override func clamped(_ viewport: CGRect) -> CGRect { world.clamped(viewport) }
 
-    // Synchronous presents (`presentsWithTransaction`) only while the window is
-    // actually being resized — they keep the drawable atomic with the bounds, but
-    // block the main thread until the GPU schedules, which is too expensive to pay
-    // on every ordinary frame (zoom animation at 120 Hz, scan ticks).
-    override func viewWillStartLiveResize() {
-        super.viewWillStartLiveResize()
-        metalLayer.presentsWithTransaction = true
-    }
+    override var homeView: CGRect { focus.map { world.framing(of: $0.rect) } ?? wholeView }
 
-    override func viewDidEndLiveResize() {
-        super.viewDidEndLiveResize()
-        metalLayer.presentsWithTransaction = false
-        // Aspect hysteresis: a drag that left the window/world aspects too far
-        // apart re-bakes the world at the new aspect — the one global re-decide
-        // allowed, and it morphs (SPEC-10 §3.1).
-        if fitMode, bounds.height > 1 {
-            let viewAspect = bounds.width / bounds.height
-            if abs(viewAspect / world.aspect - 1) > Self.aspectHysteresis {
-                world.rebake(aspect: viewAspect)
-                camera.rect = world.worldBounds
-                rebuildTiles(morph: true)
+    private func locate(_ node: FSNode, root: FSNode) -> Focus {
+        var depth = 0
+        var above = node.parent
+        while let n = above { depth += 1; above = n.parent }
+        var shown: FSNode? = node
+        while let n = shown {
+            if let rect = world.worldRect(of: n, root: root), rect.width > 0, rect.height > 0 {
+                return Focus(node: node, depth: depth, rect: rect)
             }
+            shown = n.parent
         }
-        presentTiles()
-        overlayLayer.setNeedsDisplay()
+        return Focus(node: node, depth: depth, rect: world.worldBounds)
     }
 
-    // MARK: SwiftUI → view
-
-    func apply(controller: ScanController, theme: Theme, version: UInt64, zoomRoot: FSNode?,
-               zoomRequestID: Int, selection: FSNode?, selectedExt: ExtKey?,
-               searchMatchIDs: Set<ObjectIdentifier>, highlightVersion: Int,
-               verdictVersion: Int) {
-        self.controller = controller
-
-        let themeChanged = isDark != theme.isDark
-        self.theme = theme
-        self.isDark = theme.isDark
-        if themeChanged { rebuildThemeColors() }
-
-        // The world's root is the *scan* root — the camera navigates inside it.
-        var root = zoomRoot
-        while let parent = root?.parent { root = parent }
-        let rootChanged = root !== scanRoot
-
-        let dataChanged = version != self.version || themeChanged
-        let navRequested = zoomRequestID != self.zoomRequestID && self.zoomRequestID != .min
-        let firstApply = self.zoomRequestID == .min
-        let highlightChanged = selectedExt != self.selectedExt
-            || highlightVersion != self.highlightVersion || searchMatchIDs != self.searchMatchIDs
-            // A verdict change is a recolour, not a relayout — it rides the same
-            // repack path as search and type highlighting.
-            || verdictVersion != self.verdictVersion
-        let selectionChanged = selection !== self.selection
-
-        self.version = version
-        self.zoomRoot = zoomRoot
-        self.zoomRequestID = zoomRequestID
-        self.selectedExt = selectedExt
-        self.searchMatchIDs = searchMatchIDs
-        self.highlightVersion = highlightVersion
-        self.verdictVersion = verdictVersion
-        self.selection = selection
-        self.scanRoot = root
-
-        guard let root else {
-            tiles = []; instances = []; regions = [:]; regionsBuilt = false
-            renderer.upload(instances: [], previous: nil)
-            presentTiles()
-            overlayLayer.setNeedsDisplay()
-            return
-        }
-        world.sync(root: root, version: version)
-
-        if rootChanged || firstApply {
-            // A new scan (or first appearance): fresh world, camera at fit.
-            cancelAnimations()
-            fileAttempts.removeAll()
-            fitMode = true
-            if bounds.width > 1, bounds.height > 1 {
-                let viewAspect = bounds.width / bounds.height
-                if abs(viewAspect / world.aspect - 1) > Self.aspectHysteresis {
-                    world.rebake(aspect: viewAspect)
-                }
-            }
-            camera.rect = world.worldBounds
-            // A view (re)created while zoomed — a map-mode switch, typically —
-            // must land on the zoomed folder, not the whole world: the
-            // breadcrumb, list and the other projection all point there.
-            if let target = zoomRoot, target !== root,
-               let rect = world.worldRect(of: target, root: root) {
-                camera.rect = clampedViewport(fitTarget(for: rect))
-                fitMode = false
-            }
-            rebuildTiles(morph: false)
-            presentTiles()
-            overlayLayer.setNeedsDisplay()
-            return
-        }
-
-        if dataChanged {
-            // FSEvents refresh / deletion: entries revalidate
-            // lazily (ε-local), and whatever moved morphs (SPEC-10 §3.4). A pure
-            // theme change only recolours — no motion to animate. And a *live
-            // scan* teleports: it restructures violently at 10 Hz, so sliding
-            // tiles would never land — the map read as scattered squares over
-            // the root underlay. Instant rebuilds keep every frame a coherent
-            // tiling; the morphs come back for the calm post-scan life.
-            rebuildTiles(morph: !themeChanged && !controller.isScanning)
-            presentTiles()
-            overlayLayer.setNeedsDisplay()
-        }
-
-        if navRequested, let target = zoomRoot {
-            // Explicit navigation (double-click, outline, breadcrumb, ⌘↑): an
-            // animated camera fit — the world does not move.
-            if let rect = world.worldRect(of: target, root: root) {
-                animateCamera(to: target === root ? world.worldBounds : fitTarget(for: rect))
-                fitMode = target === root
-            }
-        }
-
-        if !dataChanged {
-            if selectionChanged && selection != nil && !regionsBuilt {
-                rebuildTiles(morph: false)   // need the region map to outline the new selection
-                presentTiles()
-            } else if highlightChanged {
-                repackInstances()            // dimming changed; rects unchanged → repack
-                presentTiles()
-            }
-            if selectionChanged { overlayLayer.setNeedsDisplay() }
-        }
+    private func framing(of focus: Focus, root: FSNode) -> CGRect {
+        focus.node === root ? world.worldBounds : world.framing(of: focus.rect)
     }
 
-    private func rebuildThemeColors() {
-        backgroundCG = NSColor(theme.treemapBackground).cgColor
-        accentShadowCG = NSColor(theme.accent).withAlphaComponent(0.9).cgColor
-        layer?.backgroundColor = backgroundCG
-        backgroundComps = srgbComps(theme.treemapBackground)
-        borderComps = srgbComps(theme.treemapBorder)
+    // MARK: Drawing the world
+
+    /// The tiles for a viewport and their colours.
+    private func makeDrawing(for view: CGRect, scale: (sx: CGFloat, sy: CGFloat)? = nil,
+                             _ inputs: MapInputs, root: FSNode) -> Drawing {
+        var new = Drawing()
+        new.view = view
+        new.scale = scale ?? WorldCamera(rect: view).scale(viewSize: bounds.size)
+        new.reach = view.insetBy(dx: -view.width * TreemapWorld.buildMargin,
+                                 dy: -view.height * TreemapWorld.buildMargin)
+        new.origin = new.reach.origin
+        new.tiles = world.build(root: root, visible: view, scale: new.scale, files: { [weak self] in
+            self?.files(of: $0)
+        }).tiles
+        color(&new, inputs)
+        return new
     }
 
-    private func srgbComps(_ color: Color) -> SIMD4<Float> {
-        let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
-        return SIMD4<Float>(Float(ns.redComponent), Float(ns.greenComponent),
-                            Float(ns.blueComponent), Float(ns.alphaComponent))
-    }
-
-    // MARK: Resize (AppKit-driven — now a camera move)
-
-    override func setFrameSize(_ newSize: NSSize) {
-        let oldSize = frame.size
-        let changed = newSize != oldSize
-        super.setFrameSize(newSize)
-        guard changed else { return }
-        overlayLayer.frame = bounds
-        updateDrawableSize()
-        // This frame's present must stay atomic with the bounds change (no
-        // band behind a split-divider drag); reverted below unless a window
-        // live-resize keeps the synchronous path on.
-        metalLayer.presentsWithTransaction = true
-        if fitMode {
-            camera.rect = world.worldBounds
-        } else if oldSize.width > 1, oldSize.height > 1 {
-            // Free camera: keep the scale, reveal more/less world (map-window feel).
-            let cx = camera.rect.midX, cy = camera.rect.midY
-            let w = camera.rect.width * newSize.width / oldSize.width
-            let h = camera.rect.height * newSize.height / oldSize.height
-            camera.rect = clampedViewport(CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h))
-        }
-        maybeRebuild()
-        presentTiles()
-        overlayLayer.setNeedsDisplay()
-        if !inLiveResize { metalLayer.presentsWithTransaction = false }
-    }
-
-    // MARK: World → GPU (the only non-camera work)
-
-    /// Rebuild the LOD tile set for the current camera and pack it into GPU
-    /// instances. `morph` pairs each tile with its previous world rect (or its
-    /// nearest ancestor's) and animates the transition.
-    private func rebuildTiles(morph: Bool) {
-        hovered = nil
-        scheduleHoverRefresh()
-        guard let controller, let root = scanRoot, bounds.width > 1, bounds.height > 1,
-              camera.rect.width > 0, camera.rect.height > 0 else {
-            tiles = []; instances = []; regions = [:]; regionsBuilt = false
-            lastTargets = [:]; lastPrevs = [:]
-            renderer.upload(instances: [], previous: nil)
-            return
-        }
-        let scale = camera.scale(viewSize: bounds.size)
-        let needsRegions = selection != nil
-        let result = world.build(root: root, visible: camera.rect, scale: scale,
-                                 needsRegions: needsRegions, files: { [weak self] node in
-            self?.fileTiles(for: node, controller: controller)
-        })
-        tiles = result.tiles
-        hovered = tileUnderPointer()
-        regions = result.regions
-        regionsBuilt = needsRegions
-        builtRect = camera.rect.insetBy(dx: -camera.rect.width * TreemapWorld.buildMargin,
-                                        dy: -camera.rect.height * TreemapWorld.buildMargin)
-        builtScale = scale
-        if result.pendingFiles { scheduleFileRetry() }
-
-        // Morph pairing: a tile that existed in the previous build slides from
-        // the state it was *actually displaying* (mid-morph aware) and cross-fades
-        // its colour (the brightness renormalisation stops popping). A tile that
-        // didn't exist appears at its final place — no geometric "growth", which
-        // overlapped neighbours and read as giant squares during a zoom.
-        let doMorph = morph && !lastTargets.isEmpty && !inLiveResize && !prefersReducedMotion
-        packInstances()
-        var previous: [TileInstance]? = nil
-        if doMorph {
-            let t = morphT
-            var prev = instances
-            for i in tiles.indices {
-                guard let target = lastTargets[TreemapWorld.TileKey(tiles[i])] else { continue }
-                var from = target
-                if t < 1, let p = lastPrevs[TreemapWorld.TileKey(tiles[i])] {
-                    from.rect = lerp(p.rect, target.rect, CGFloat(t))
-                    from.color = p.color + (target.color - p.color) * t
-                }
-                prev[i].origin.x = Float(from.rect.minX - rebaseOrigin.x)
-                prev[i].origin.z = Float(from.rect.minY - rebaseOrigin.y)
-                prev[i].size.x = Float(from.rect.width)
-                prev[i].size.z = Float(from.rect.height)
-                prev[i].color = from.color
-            }
-            previous = prev
-        }
-        recordMorphState(previous: previous)
-
-        renderer.upload(instances: instances, previous: previous)
-        if previous != nil { startMorph() } else { morphT = 1 }
-    }
-
-    /// Snapshot the pairing dictionaries for the *next* rebuild.
-    private func recordMorphState(previous: [TileInstance]?) {
-        var targets: [TreemapWorld.TileKey: TileState] = [:]
-        targets.reserveCapacity(tiles.count)
-        var prevs: [TreemapWorld.TileKey: TileState] = [:]
-        if previous != nil { prevs.reserveCapacity(tiles.count) }
-        for i in tiles.indices {
-            let key = TreemapWorld.TileKey(tiles[i])
-            targets[key] = TileState(rect: tiles[i].rect, color: instances[i].color)
-            if let previous {
-                let p = previous[i]
-                prevs[key] = TileState(
-                    rect: CGRect(x: CGFloat(p.origin.x) + rebaseOrigin.x,
-                                 y: CGFloat(p.origin.z) + rebaseOrigin.y,
-                                 width: CGFloat(p.size.x), height: CGFloat(p.size.z)),
-                    color: p.color)
-            }
-        }
-        lastTargets = targets
-        lastPrevs = prevs
-    }
-
-    private func lerp(_ a: CGRect, _ b: CGRect, _ t: CGFloat) -> CGRect {
-        CGRect(x: a.minX + (b.minX - a.minX) * t,
-               y: a.minY + (b.minY - a.minY) * t,
-               width: a.width + (b.width - a.width) * t,
-               height: a.height + (b.height - a.height) * t)
-    }
-
-    /// Rebuild the camera-dependent parts only when the camera leaves the built
-    /// margin or its scale drifts past the LOD band. Pure camera frames skip this.
-    private func maybeRebuild() {
-        guard scanRoot != nil else { return }
-        guard builtRect.width > 0 else {
-            // Nothing built yet (the first apply ran before the view had a size).
-            rebuildTiles(morph: false)
-            return
-        }
-        let scale = camera.scale(viewSize: bounds.size)
-        let scaleDrift = max(scale.sx / builtScale.sx, scale.sy / builtScale.sy)
-        let outgrown = !builtRect.contains(camera.rect)
-        if outgrown || scaleDrift > 1.3 || scaleDrift < 0.77 {
-            // Zoom-driven rebuilds morph (LOD splits/merges — the Maps feel). A
-            // pan moves nothing and its edge fills still appear instantly; there
-            // the morph only cross-fades the brightness, whose reference is the
-            // biggest tile in view and may just have left it.
-            rebuildTiles(morph: true)
-        }
-    }
-
-    /// Pack `tiles` into GPU `instances`: camera-rebased world rect on the ground
-    /// plane (Float precision holds because coordinates are relative to the built
-    /// visible rect — the floating origin), packed sRGB colour, dim folded in.
-    private func packInstances() {
-        let n = tiles.count
-        rebaseOrigin = builtRect.origin
-        let key = ColorKey(isDark: isDark, version: version)
-        if colorKey != key {
-            hueIndexCache.removeAll(keepingCapacity: true)
-            colorLUT = Array(repeating: nil, count: paletteCount * Self.brightnessBuckets)
-            colorKey = key
-        }
-        if sizeScratch.count < n { sizeScratch = [Int64](repeating: 0, count: n) }
-        var maxSize: Int64 = 1
-        for i in 0..<n {
-            let s = tileSize(tiles[i])
-            sizeScratch[i] = s
+    private func color(_ drawing: inout Drawing, _ inputs: MapInputs) {
+        var painter = MapPainter(inputs)
+        var largest: Int64 = 1
+        drawing.looks.removeAll(keepingCapacity: true)
+        drawing.looks.reserveCapacity(drawing.tiles.count)
+        for tile in drawing.tiles {
+            let bytes = Self.bytes(of: tile)
             // An underlay is as big as everything on top of it: measured against
             // the scan root's, every tile of a zoomed-in folder is equally dark.
-            if s > maxSize, !tiles[i].isUnderlay { maxSize = s }
+            if !tile.isUnderlay { largest = max(largest, bytes) }
+            drawing.looks.append(painter.look(tile.node, file: tile.file, bytes: bytes))
         }
-        let denom = Double(maxSize)
-        let highlightName = selectedExt?.displayName
-        let hasSearch = highlightName == nil && !searchMatchIDs.isEmpty
-        instances.removeAll(keepingCapacity: true)
-        instances.reserveCapacity(n)
-        for i in 0..<n {
-            let tile = tiles[i]
-            let r = tile.rect
-            let weight = min(1.0, max(0.0, pow(Double(sizeScratch[i]) / denom, 0.40)))
-            var dim: Float = 0
-            if let highlightName {
-                let tileExt = tile.file?.extName ?? tile.node.dominantExt.displayName
-                if tileExt != highlightName { dim = 1 }
-            } else if hasSearch, !isUnderMatch(tile.node) {
-                dim = 1
-            }
-            instances.append(TileInstance(
-                origin: SIMD4<Float>(Float(r.minX - rebaseOrigin.x), 0, Float(r.minY - rebaseOrigin.y), 0),
-                size: SIMD4<Float>(Float(r.width), 0, Float(r.height), dim),
-                color: verdictTinted(tileColor(for: tile, weight: weight), tile.node)))
+        drawing.gain = MapPainter.gain(for: largest)
+        drawing.instances.removeAll(keepingCapacity: true)
+        drawing.instances.reserveCapacity(drawing.tiles.count)
+        for (tile, look) in zip(drawing.tiles, drawing.looks) {
+            var instance = TileInstance(origin: .zero, size: .zero, color: .zero)
+            instance.place(tile.rect, from: drawing.origin)
+            instance.paint = painter.paint(look, gain: drawing.gain)
+            drawing.instances.append(instance)
         }
     }
 
-    /// Blend a tile toward its verdict (SPEC-14 §3.5). Applied *after* the
-    /// palette LUT so a verdict never poisons the cached type colours, and only
-    /// when verdicts exist — the common case pays one dictionary-empty check.
-    private func verdictTinted(_ color: SIMD4<Float>, _ node: FSNode) -> SIMD4<Float> {
-        guard let controller, let note = controller.verdict(for: node) else { return color }
-        return note.verdict.applied(to: color)
-    }
-
-    /// Highlight/search change: same tiles, new dims — repack and re-upload.
-    private func repackInstances() {
-        packInstances()
-        renderer.upload(instances: instances, previous: nil)
-        morphT = 1
-        recordMorphState(previous: nil)   // future morphs fade from the new colours
-    }
-
-    private func tileSize(_ tile: TreemapWorld.Tile) -> Int64 {
+    private static func bytes(of tile: TreemapWorld.Tile) -> Int64 {
         if let file = tile.file { return file.size }
+        if tile.unlistedBytes > 0 { return tile.unlistedBytes }
         return tile.isFileBlock ? tile.node.directFilesPhysical : tile.node.sizeOnDisk
     }
 
-    /// File tiles for a folder whose block crossed the file-LOD threshold.
-    /// `nil` = listing still loading (a one-shot rebuild retries shortly).
-    private func fileTiles(for node: FSNode, controller: ScanController) -> [FileTileInfo]? {
-        guard controller.isHostScan, !controller.isScanning else { return [] }
-        let items = controller.filesIn(node)
-        if items.isEmpty && node.directFileCount > 0 {
-            let id = ObjectIdentifier(node)
-            let attempts = fileAttempts[id, default: 0]
-            if attempts < 3 {
-                fileAttempts[id] = attempts + 1
-                return nil   // in flight
-            }
-            return []        // failed/blocked: keep the aggregate block
-        }
-        fileAttempts[ObjectIdentifier(node)] = nil
-        return items.map {
-            FileTileInfo(name: $0.name, size: $0.physical, extName: OutlineRowView.extDisplay($0.name),
-                         divergence: $0.divergence)
-        }
+    private func paints(of drawing: Drawing, gain: Double, _ inputs: MapInputs) -> [SIMD4<Float>] {
+        let painter = MapPainter(inputs)
+        return drawing.looks.map { painter.paint($0, gain: gain) }
     }
 
-    private func scheduleFileRetry() {
-        guard !fileRetryScheduled else { return }
-        fileRetryScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self else { return }
-            self.fileRetryScheduled = false
-            self.rebuildTiles(morph: true)
-            self.presentTiles()
-        }
+    /// The brightness on screen now, mid-fade included.
+    private var shownGain: Double {
+        guard let transition else { return drawing.gain }
+        let end = arrival?.gain ?? drawing.gain
+        return (previousGain ?? end) + (end - (previousGain ?? end)) * transition.progress
     }
 
-    /// sRGB RGBA for a tile, memoised in a bounded `(hueIndex, bucket)` LUT —
-    /// no per-frame `NSColor`/hashing on the hot path.
-    private func tileColor(for tile: TreemapWorld.Tile, weight: Double) -> SIMD4<Float> {
-        let hueIdx: Int
-        if let ext = tile.file?.extName {
-            hueIdx = Theme.stableIndex(ext, paletteCount)
-        } else {
-            let oid = ObjectIdentifier(tile.node)
-            if let cached = hueIndexCache[oid] {
-                hueIdx = cached
-            } else {
-                hueIdx = Theme.stableIndex(tile.node.dominantExt.displayName, paletteCount)
-                hueIndexCache[oid] = hueIdx
-            }
-        }
-        let bucket = min(Self.brightnessBuckets - 1, Int(weight * Double(Self.brightnessBuckets)))
-        let lutKey = hueIdx * Self.brightnessBuckets + bucket
-        if let cached = colorLUT[lutKey] { return cached }
-        let ns = NSColor(theme.treemapTypeColor(
-            hueIndex: hueIdx, weight: (Double(bucket) + 0.5) / Double(Self.brightnessBuckets)))
-        let s = ns.usingColorSpace(.sRGB) ?? ns
-        let v = SIMD4<Float>(Float(s.redComponent), Float(s.greenComponent), Float(s.blueComponent), 1)
-        colorLUT[lutKey] = v
-        return v
+    /// The tiles as they are on screen now, mid-morph included.
+    private var shownInstances: [TileInstance] {
+        guard let previous, let transition, previous.count == drawing.instances.count else { return drawing.instances }
+        let t = Float(transition.progress)
+        return zip(previous, drawing.instances).map { $0.mixed(with: $1, t) }
     }
 
-    /// Push the current world to screen through the camera — a pure GPU render.
-    /// Never while detached (drawables presented to an uncomposited layer are
-    /// lost and drain the pool); a dropped frame schedules one retry so the map
-    /// can't stay blank until the next data tick.
-    private func presentTiles() {
-        guard window != nil else { return }
-        let viewport = camera.rect.offsetBy(dx: -rebaseOrigin.x, dy: -rebaseOrigin.y)
-        let presented = renderer.draw(
+    private func upload() {
+        uploadOrigin = drawing.origin
+        renderer.upload(instances: drawing.instances, previous: previous)
+    }
+
+    override func clear() {
+        focusWork?.cancel()
+        drawing = Drawing()
+        previous = nil
+        previousGain = nil
+        arrival = nil
+        focus = nil
+        upload()
+    }
+
+    override func render(progress: Float) -> Bool {
+        let viewport = camera.rect.offsetBy(dx: -uploadOrigin.x, dy: -uploadOrigin.y)
+        return renderer.draw(
             into: metalLayer,
             camera: Camera.ortho(viewport: viewport),
             pointsPerUnit: camera.scale(viewSize: bounds.size),
-            morph: morphT,
+            morph: progress,
             clearColor: backgroundComps,
             borderColor: borderComps)
-        if !presented, !presentRetryScheduled, bounds.width > 1 {
-            presentRetryScheduled = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                guard let self else { return }
-                self.presentRetryScheduled = false
-                self.presentTiles()
+    }
+
+    // MARK: Changes
+
+    override func reset(_ inputs: MapInputs, root: FSNode) {
+        focusWork?.cancel()
+        isFocusStale = false
+        world.sync(root: root, version: inputs.version)
+        if isAspectOff { world.rebake(aspect: bounds.width / bounds.height) }
+        // A view (re)created while zoomed — a map-mode switch, typically — must land
+        // on the zoomed folder, not the whole world: the breadcrumb, the list and the
+        // other projection all point there.
+        let here = locate(inputs.zoomRoot ?? root, root: root)
+        focus = here
+        camera.rect = framing(of: here, root: root)
+        drawing = makeDrawing(for: camera.rect, inputs, root: root)
+        previous = nil
+        previousGain = nil
+        upload()
+    }
+
+    override func refresh(_ inputs: MapInputs, root: FSNode, animated: Bool) -> Bool {
+        relayout(inputs, root: root, animated: animated) {
+            world.sync(root: root, version: inputs.version)
+        }
+    }
+
+    private var isAspectOff: Bool {
+        abs(bounds.width / bounds.height / world.aspect - 1) > Self.aspectHysteresis
+    }
+
+    /// A pane that has taken another shape lays the world out again at that shape —
+    /// the one global re-decide allowed, and it morphs (SPEC-10 §3.1).
+    override func sizeSettled(_ inputs: MapInputs, root: FSNode, animated: Bool) -> Bool {
+        guard isAspectOff else { return false }
+        let aspect = bounds.width / bounds.height
+        let before = world.aspect
+        return relayout(inputs, root: root, animated: animated) {
+            world.rebake(aspect: aspect)
+        } && world.aspect != before
+    }
+
+    /// Let the world move — its data or its shape — without losing what one is
+    /// looking at: the camera goes with the folder it is on. Returns whether there is
+    /// anything new to see.
+    private func relayout(_ inputs: MapInputs, root: FSNode, animated: Bool, _ change: () -> Void) -> Bool {
+        if isFocusStale || focus == nil { deriveFocus(root: root) }
+        let before = focus ?? Focus(node: root, depth: 0, rect: world.worldBounds)
+        let goal = self.goal
+        let wasFramed = WorldCamera(rect: goal).isNearly(framing(of: before, root: root))
+        let oldAspect = world.aspect
+        change()
+        // A folder read again is another node at the same place. One that is gone
+        // leaves the map on what is left above it.
+        let node = isInTree(before.node) ? before.node : inputs.zoomRoot ?? root
+        let after = locate(node, root: root)
+        focus = after
+        let end = wasFramed || after.depth < before.depth
+            ? framing(of: after, root: root)
+            : world.clamped(WorldCamera(rect: goal).following(
+                before.rect, to: after.rect, aspect: world.aspect == oldAspect ? nil : world.aspect))
+
+        // The same viewport as last time if nothing moved: drawn for another one, the
+        // same tiles would not compare.
+        let stays = WorldCamera(rect: end).isNearly(goal) && !needsRebuild(at: end)
+            && world.aspect == oldAspect
+        var new = makeDrawing(for: stays ? drawing.view : end, scale: stays ? drawing.scale : nil,
+                              inputs, root: root)
+        if stays, new.instances.count == drawing.instances.count,
+           zip(new.instances, drawing.instances).allSatisfy({ $0.looksLike($1, scale: drawing.scale) }) {
+            // Other nodes perhaps, but nothing to see: whatever moves goes on moving.
+            drawing.tiles = new.tiles
+            drawing.looks = new.looks
+            return false
+        }
+        if animated {
+            previous = morph(from: drawing, shown: shownInstances, to: &new)
+            previousGain = nil
+            drawing = new
+            upload()
+            begin(Self.morphDuration, camera: end == camera.rect ? nil : (camera.rect, end))
+        } else {
+            endTransition()
+            previous = nil
+            previousGain = nil
+            camera.rect = end
+            drawing = new
+            upload()
+        }
+        return true
+    }
+
+    /// Where every tile of `new` starts from: where the screen has it, or in the
+    /// folder it appears in, wherever the screen has that one.
+    private func morph(from old: Drawing, shown: [TileInstance], to new: inout Drawing) -> [TileInstance] {
+        var pairing = TilePairing(count: old.tiles.count) { TreemapWorld.TileKey(old.tiles[$0]) }
+        let pairs = new.tiles.map { pairing.index(of: TreemapWorld.TileKey($0)) }
+        let origins = TreemapWorld.origins(of: new.tiles, shown: pairs.map { pair in
+            pair.map { shown[$0].rect(from: old.origin) }
+        })
+        var result = new.instances
+        for i in result.indices {
+            result[i].place(origins[i], from: new.origin)
+            if let pair = pairs[i] { result[i].paint = shown[pair].paint }
+        }
+        return result
+    }
+
+    override func needsRebuild(at viewport: CGRect) -> Bool {
+        let scale = WorldCamera(rect: viewport).scale(viewSize: bounds.size)
+        let drift = max(scale.sx / drawing.scale.sx, scale.sy / drawing.scale.sy)
+        return !drawing.reach.contains(viewport) || drift > 1.3 || drift < 0.77
+    }
+
+    override func rebuildForCamera(_ inputs: MapInputs, root: FSNode) {
+        let shown = shownGain
+        arrival = nil
+        drawing = makeDrawing(for: camera.rect, inputs, root: root)
+        fade(from: shown, inputs)
+    }
+
+    /// Show `drawing` from the brightness on screen to its own. The world does not
+    /// move with the camera, but the biggest tile in view, which brightness is
+    /// measured against, may just have left it.
+    private func fade(from shown: Double, _ inputs: MapInputs) {
+        previous = nil
+        previousGain = nil
+        if canAnimate, abs(shown / drawing.gain - 1) > 0.004 {
+            var start = drawing.instances
+            for (i, paint) in paints(of: drawing, gain: shown, inputs).enumerated() { start[i].paint = paint }
+            previous = start
+            previousGain = shown
+        }
+        upload()
+        if previous != nil { begin(Self.morphDuration) } else { endTransition() }
+    }
+
+    override func repaint(_ inputs: MapInputs) {
+        // A morph under way goes on; what it started from is painted over too.
+        let start = previous
+        color(&drawing, inputs)
+        if var start, start.count == drawing.instances.count {
+            for i in start.indices { start[i].paint = drawing.instances[i].paint }
+            previous = start
+        }
+        previousGain = nil
+        upload()
+    }
+
+    override func settle() {
+        guard arrival != nil || previous != nil else { return }
+        if let arrival { drawing = arrival }
+        arrival = nil
+        previous = nil
+        previousGain = nil
+        upload()
+    }
+
+    // MARK: Navigation (SPEC-10 M2 — the map)
+
+    /// Explicit navigation (double-click, outline, breadcrumb, menu): an animated
+    /// camera fit — the world does not move.
+    override func navigate(_ inputs: MapInputs, root: FSNode, dataChanged: Bool, animated: Bool) {
+        focusWork?.cancel()
+        isFocusStale = false
+        if dataChanged {
+            _ = refresh(inputs, root: root, animated: false)
+        }
+        let target = locate(inputs.zoomRoot ?? root, root: root)
+        focus = target
+        let end = framing(of: target, root: root)
+        guard end != camera.rect else { return }
+        guard animated else {
+            endTransition()
+            camera.rect = end
+            drawing = makeDrawing(for: end, inputs, root: root)
+            previous = nil
+            previousGain = nil
+            upload()
+            return
+        }
+        if needsRebuild(at: end) { takeOff(for: end, inputs, root: root) } else { settle() }
+        begin(Self.flightDuration, camera: (camera.rect, end), isFlight: true)
+    }
+
+    /// Have the tiles of the arrival before leaving. The camera used to fly over what
+    /// was drawn for the departure: a zoom out crossed the void, a dive went into
+    /// tiles without details, and the arrival popped in on landing.
+    ///
+    /// The coarser of the two drawings lies underneath, the finer one on top. Details
+    /// come out of the colour of the tile that stood for them, or sink back into it.
+    private func takeOff(for end: CGRect, _ inputs: MapInputs, root: FSNode) {
+        let shown = shownGain
+        let here = drawing
+        let there = makeDrawing(for: end, inputs, root: root)
+        let herePaint = paints(of: here, gain: shown, inputs)
+        let therePaint = there.instances.map(\.paint)
+        var scene = Scene(origin: here.view.width < there.view.width ? here.origin : there.origin)
+        if there.reach.contains(here.view) {
+            scene.add(there, from: paints(of: there, gain: shown, inputs), to: therePaint)
+            scene.add(here, from: herePaint, to: covered(here, by: there, therePaint), onTop: true)
+        } else if here.reach.contains(there.view) {
+            scene.add(here, from: herePaint, to: paints(of: here, gain: there.gain, inputs))
+            scene.add(there, from: covered(there, by: here, herePaint), to: therePaint, onTop: true)
+        } else {
+            // From one place to another: what lies between them, underneath both.
+            let wide = makeDrawing(for: world.clamped(here.view.union(there.view)), inputs, root: root)
+            scene.add(wide, from: paints(of: wide, gain: shown, inputs), to: paints(of: wide, gain: there.gain, inputs))
+            scene.add(here, from: herePaint, to: paints(of: here, gain: there.gain, inputs), onTop: true)
+            scene.add(there, from: paints(of: there, gain: shown, inputs), to: therePaint, onTop: true)
+        }
+        arrival = there
+        previous = nil
+        previousGain = shown
+        uploadOrigin = scene.origin
+        renderer.upload(instances: scene.end, previous: scene.start)
+    }
+
+    /// Both ends of the flight, in one list.
+    private struct Scene {
+        let origin: CGPoint
+        var start: [TileInstance] = []
+        var end: [TileInstance] = []
+
+        /// A drawing on top of another must leave alone what it does not know: the
+        /// underlay of a folder that sticks out of its view hides everything beyond.
+        mutating func add(_ drawing: Drawing, from: [SIMD4<Float>], to: [SIMD4<Float>], onTop: Bool = false) {
+            for i in drawing.tiles.indices {
+                let tile = drawing.tiles[i]
+                if onTop, tile.isUnderlay, !drawing.reach.contains(tile.rect) { continue }
+                var instance = drawing.instances[i]
+                instance.place(tile.rect, from: origin)
+                instance.paint = from[i]
+                start.append(instance)
+                instance.paint = to[i]
+                end.append(instance)
             }
         }
     }
 
-    // MARK: Camera navigation (SPEC-10 M2 — the map)
-
-    /// Expand a node's rect to the world aspect (the camera rect's invariant
-    /// aspect), so a navigation fit never changes the on-screen stretch.
-    private func fitTarget(for rect: CGRect) -> CGRect {
-        let aspect = world.aspect
-        var w = rect.width, h = rect.height
-        if w / h > aspect { h = w / aspect } else { w = h * aspect }
-        // Slight breathing room around the target folder.
-        w *= 1.02; h *= 1.02
-        return clampedViewport(CGRect(x: rect.midX - w / 2, y: rect.midY - h / 2, width: w, height: h))
-    }
-
-    /// Keep the viewport inside the world (when smaller) and snap to fit (when
-    /// it would exceed it). Also bounds the zoom-in so Double math stays sane.
-    private func clampedViewport(_ rect: CGRect) -> CGRect {
-        var r = rect
-        let wb = world.worldBounds
-        let minW = wb.width / 1_000_000
-        if r.width < minW {
-            let f = minW / r.width
-            r = CGRect(x: r.midX - r.width * f / 2, y: r.midY - r.height * f / 2,
-                       width: r.width * f, height: r.height * f)
+    /// For each tile of `fine`, the paint of the tile of `coarse` it is in.
+    private func covered(_ fine: Drawing, by coarse: Drawing, _ paint: [SIMD4<Float>]) -> [SIMD4<Float>] {
+        var cover = TileCover(count: coarse.tiles.count) { TreemapWorld.TileKey(coarse.tiles[$0]) }
+        return fine.tiles.indices.map { i in
+            let tile = fine.tiles[i]
+            let index = cover.index(of: TreemapWorld.TileKey(tile), group: TreemapWorld.TileKey(blockOf: tile),
+                                    depth: tile.depth)
+            return index.map { paint[$0] } ?? fine.instances[i].paint
         }
-        if r.width >= wb.width || r.height >= wb.height {
-            return wb
-        }
-        if r.minX < wb.minX { r.origin.x = wb.minX }
-        if r.minY < wb.minY { r.origin.y = wb.minY }
-        if r.maxX > wb.maxX { r.origin.x = wb.maxX - r.width }
-        if r.maxY > wb.maxY { r.origin.y = wb.maxY - r.height }
-        return r
     }
 
-    override func scrollWheel(with event: NSEvent) {
-        guard scanRoot != nil else { return }
-        let isGesture = event.phase != [] || event.momentumPhase != []
-        if isGesture {
-            // Trackpad: two-finger pan — the content follows the fingers
-            // (`scrollingDelta` already folds in the natural-scrolling preference).
-            let delta = CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY)
-            camera.pan(byView: delta, viewSize: bounds.size)
-            camera.rect = clampedViewport(camera.rect)
-            fitMode = camera.rect == world.worldBounds
-        } else {
-            // Mouse wheel: zoom toward the cursor (the Maps convention). Precise
-            // devices report pixel deltas (±tens per notch) where a classic wheel
-            // reports lines (±1–3): normalise to "steps" and bound the per-event
-            // factor so one notch is a smooth ×1.15, never a teleport.
-            guard event.scrollingDeltaY != 0 else { return }
-            let steps = event.hasPreciseScrollingDeltas
-                ? event.scrollingDeltaY / 12
-                : event.scrollingDeltaY
-            let factor = min(2.0, max(0.5, pow(1.15, steps)))
-            zoomCamera(by: factor, anchor: topLeftPoint(event))
-        }
-        cameraMoved()
+    // MARK: The folder the camera is on
+
+    private func deriveFocus(root: FSNode) {
+        let node = world.focusNode(root: root, visible: camera.rect, current: focus?.node)
+        focus = locate(node, root: root)
+        isFocusStale = false
     }
 
-    override func magnify(with event: NSEvent) {
-        guard scanRoot != nil else { return }
-        zoomCamera(by: 1 + event.magnification, anchor: topLeftPoint(event))
-        cameraMoved()
-    }
-
-    private func zoomCamera(by factor: CGFloat, anchor: CGPoint) {
-        guard factor > 0 else { return }
-        camera.zoom(by: factor, anchorView: anchor, viewSize: bounds.size)
-        camera.rect = clampedViewport(camera.rect)
-        fitMode = camera.rect == world.worldBounds
-    }
-
-    /// Common postlude of every interactive camera move.
-    private func cameraMoved() {
-        camAnimating = false
-        maybeRebuild()
-        presentTiles()
-        overlayLayer.setNeedsDisplay()
-        scheduleHoverRefresh()
-        scheduleFocusDerivation()
-    }
-
-    /// After the camera settles, derive the deepest folder containing the view —
-    /// the breadcrumb/list follow the map (`zoomRoot` as a derived value).
-    private func scheduleFocusDerivation() {
+    /// Once the camera has settled, the breadcrumb and the list follow the map
+    /// (`zoomRoot` as a derived value). Not after a navigation: that one said where
+    /// the map is.
+    override func cameraMovedByHand() {
+        isFocusStale = true
         focusWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let controller = self.controller, let root = self.scanRoot else { return }
-            let focus = self.world.focusNode(root: root, visible: self.camera.rect)
-            if focus !== controller.zoomRoot { controller.cameraDidFocus(focus) }
+            guard let self, let inputs = self.inputs, let root = self.scanRoot else { return }
+            if self.isFocusStale { self.deriveFocus(root: root) }
+            guard let focus = self.focus else { return }
+            inputs.controller.cameraDidFocus(focus.node)
+            self.reportCamera()
         }
         focusWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
-    /// Mouse location in top-left view coordinates (the world's orientation).
-    private func topLeftPoint(_ event: NSEvent) -> CGPoint {
-        let p = convert(event.locationInWindow, from: nil)
-        return CGPoint(x: p.x, y: bounds.height - p.y)
+    // MARK: Overlay
+
+    override func fillsView(_ shape: MapShape) -> Bool {
+        guard case .rect(let rect) = shape else { return false }
+        return rect.contains(camera.rect)
     }
 
-    // MARK: Animation clock (camera fits + morphs share one link)
-
-    private func animateCamera(to target: CGRect) {
-        // Reduce Motion: arriving is what matters, not the flight.
-        guard !prefersReducedMotion else {
-            landCamera(at: target)
-            presentTiles()
-            return
+    /// The tile of the selection, or of the first folder around it that is large
+    /// enough to have one.
+    override func shape(of node: FSNode, file: String?, root: FSNode) -> MapShape? {
+        let drawing = arrival ?? drawing
+        if let file, let tile = drawing.tiles.first(where: { $0.node === node && $0.file?.name == file }) {
+            return .rect(tile.rect)
         }
-        camFrom = camera.rect
-        camTo = target
-        camStart = -1
-        camAnimating = true
-        scheduleHoverRefresh()   // nothing to describe mid-flight
-        ensureLink()
-    }
-
-    private func landCamera(at target: CGRect) {
-        camAnimating = false
-        camera.rect = target
-        fitMode = camera.rect == world.worldBounds
-        maybeRebuild()
-        overlayLayer.setNeedsDisplay()
-        scheduleHoverRefresh()
-        scheduleFocusDerivation()
-    }
-
-    private func startMorph() {
-        morphT = 0
-        morphStart = -1
-        ensureLink()
-    }
-
-    private func ensureLink() {
-        guard animLink == nil else { return }
-        let link = displayLink(target: self, selector: #selector(animStep(_:)))
-        link.add(to: .main, forMode: .common)
-        animLink = link
-    }
-
-    @objc private func animStep(_ link: CADisplayLink) {
-        var active = false
-        if camAnimating {
-            if camStart < 0 { camStart = link.timestamp }
-            let t = min(1, (link.timestamp - camStart) / Self.camDuration)
-            camera.rect = interpolatedViewport(easeInOut(t))
-            if t >= 1 {
-                landCamera(at: camTo)
-            } else {
-                active = true
+        var shown: FSNode? = node
+        while let n = shown {
+            if let rect = world.worldRect(of: n, root: root),
+               min(rect.width * drawing.scale.sx, rect.height * drawing.scale.sy) >= TreemapWorld.LOD().cullSide {
+                return .rect(rect)
             }
-        }
-        if morphT < 1 {
-            if morphStart < 0 { morphStart = link.timestamp }
-            let t = min(1, (link.timestamp - morphStart) / Self.morphDuration)
-            morphT = Float(easeInOut(t))
-            if t < 1 { active = true }
-        }
-        presentTiles()
-        if !active {
-            animLink?.invalidate()
-            animLink = nil
-        }
-    }
-
-    private func cancelAnimations() {
-        animLink?.invalidate()
-        animLink = nil
-        camAnimating = false
-        morphT = 1
-        focusWork?.cancel()
-    }
-
-    /// Geometric interpolation of the viewport (constant-velocity zoom) between the
-    /// two framings, `e` already eased.
-    private func interpolatedViewport(_ e: Double) -> CGRect {
-        let a = camFrom, b = camTo
-        let aw = max(Double(a.width), 0.5), ah = max(Double(a.height), 0.5)
-        let w = aw * pow(Double(b.width) / aw, e)
-        let h = ah * pow(Double(b.height) / ah, e)
-        let cx = Double(a.midX) + (Double(b.midX) - Double(a.midX)) * e
-        let cy = Double(a.midY) + (Double(b.midY) - Double(a.midY)) * e
-        return CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
-    }
-
-    private func easeInOut(_ t: Double) -> Double {
-        t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2
-    }
-
-    // MARK: Drawing (CG overlay — follows the camera)
-
-    func draw(_ layer: CALayer, in ctx: CGContext) {
-        // The layer context is native Core Graphics: bottom-left, y-up, text upright.
-        // World rects are converted to top-left view coordinates via the camera,
-        // then flipped into this space at draw time (`flip`).
-        guard layer === overlayLayer else { return }
-        drawOverlay(in: ctx, size: layer.bounds.size)
-    }
-
-    /// Flip a top-left view rect into the context's native bottom-left space.
-    private func flip(_ r: CGRect, _ height: CGFloat) -> CGRect {
-        CGRect(x: r.minX, y: height - r.maxY, width: r.width, height: r.height)
-    }
-
-    private func drawOverlay(in ctx: CGContext, size: CGSize) {
-        guard !camAnimating else { return }   // redrawn when the camera lands
-        if let selection, let sel = selectionRect(for: selection),
-           case let r = flip(camera.worldToView(sel, viewSize: bounds.size), size.height),
-           r.intersects(CGRect(origin: .zero, size: size)) {
-            // Spotlight: dim everything outside the selected region.
-            ctx.setFillColor(Self.spotlightDimCG)
-            ctx.addRect(CGRect(origin: .zero, size: size))
-            ctx.addRect(r)
-            ctx.fillPath(using: .evenOdd)
-
-            // Dark inner liseré + bright white edge (strokeBorder draws inside the
-            // frame, so inset by half the line width to match).
-            ctx.setStrokeColor(Self.blackBorderCG)
-            ctx.setLineWidth(4)
-            ctx.stroke(r.insetBy(dx: 2, dy: 2))
-
-            ctx.saveGState()
-            ctx.setShadow(offset: .zero, blur: 6, color: accentShadowCG)
-            ctx.setStrokeColor(Self.whiteCG)
-            ctx.setLineWidth(2)
-            ctx.stroke(r.insetBy(dx: 1, dy: 1))
-            ctx.restoreGState()
-        }
-        if let hovered {
-            let r = flip(camera.worldToView(hovered.rect, viewSize: bounds.size), size.height)
-            ctx.setStrokeColor(Self.hoverCG)
-            ctx.setLineWidth(1.5)
-            ctx.stroke(r.insetBy(dx: 0.75, dy: 0.75))
-        }
-    }
-
-    private func isUnderMatch(_ node: FSNode) -> Bool {
-        var current: FSNode? = node
-        while let n = current {
-            if searchMatchIDs.contains(ObjectIdentifier(n)) { return true }
-            current = n.parent
-        }
-        return false
-    }
-
-    /// Bounding region of a directory in the current build, falling back to the
-    /// nearest ancestor that has one (the tile it visually lives inside).
-    private func selectionRect(for node: FSNode) -> CGRect? {
-        var cur: FSNode? = node
-        while let n = cur {
-            if let r = regions[ObjectIdentifier(n)] {
-                // Selecting the whole visible world would spotlight everything: skip.
-                return r.contains(camera.rect) ? nil : r
-            }
-            cur = n.parent
+            shown = n.parent
         }
         return nil
     }
 
-    // MARK: Hit testing & interaction
+    override func outline(of shape: MapShape, inset: CGFloat) -> CGPath? {
+        guard case .rect(let rect) = shape else { return nil }
+        let top = camera.worldToView(rect, viewSize: bounds.size)
+        // The overlay is y-up. Cut a little outside the view: the edges of a tile a
+        // thousand screens wide are not worth a thousand screens of outline.
+        let flipped = CGRect(x: top.minX, y: bounds.height - top.maxY, width: top.width, height: top.height)
+        let visible = flipped.intersection(bounds.insetBy(dx: -12, dy: -12))
+        guard !visible.isNull else { return nil }
+        let inset = min(inset, visible.width / 2, visible.height / 2)
+        return CGPath(rect: visible.insetBy(dx: inset, dy: inset), transform: nil)
+    }
+
+    // MARK: Hit testing
 
     /// The topmost tile at `point` (a mouse location in view coordinates). Mouse
     /// coordinates arrive bottom-left; the camera converts to world space. Tiles
     /// below the sub-pixel cull can't be hit — hover/click/menu must never land
-    /// on a tile the user can't see. Named to avoid clashing with `NSView.hitTest(_:)`.
-    private func tileAt(_ point: CGPoint) -> TreemapWorld.Tile? {
-        let pTop = CGPoint(x: point.x, y: bounds.height - point.y)
-        let p = camera.viewToWorld(pTop, viewSize: bounds.size)
-        for tile in tiles.reversed() where tile.rect.contains(p) {
-            return tile
-        }
-        return nil
+    /// on a tile the user can't see.
+    override func target(at point: CGPoint) -> MapTarget? {
+        let p = camera.viewToWorld(CGPoint(x: point.x, y: bounds.height - point.y), viewSize: bounds.size)
+        guard let tile = drawing.tiles.last(where: { $0.rect.contains(p) }) else { return nil }
+        return MapTarget(node: tile.node, part: tile.isFileBlock ? .looseFiles : .whole, file: tile.file,
+                         bytes: Self.bytes(of: tile), shape: .rect(tile.rect))
+    }
+}
+
+private extension TileInstance {
+    /// Flat on the ground plane, relative to `base`.
+    mutating func place(_ rect: CGRect, from base: CGPoint) {
+        origin = SIMD4<Float>(Float(rect.minX - base.x), 0, Float(rect.minY - base.y), 0)
+        size = SIMD4<Float>(Float(rect.width), 0, Float(rect.height), size.w)
     }
 
-    private var trackingArea: NSTrackingArea?
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(rect: bounds,
-                                  options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-                                  owner: self, userInfo: nil)
-        addTrackingArea(area)
-        trackingArea = area
+    func rect(from base: CGPoint) -> CGRect {
+        CGRect(x: CGFloat(origin.x) + base.x, y: CGFloat(origin.z) + base.y,
+               width: CGFloat(size.x), height: CGFloat(size.z))
     }
 
-    override func mouseMoved(with event: NSEvent) {
-        guard !camAnimating else { return }   // ignore hover while the camera flies
-        let p = convert(event.locationInWindow, from: nil)
-        let hit = tileAt(p)
-        if hit?.rect != hovered?.rect { setHover(hit) }
-    }
-
-    override func mouseExited(with event: NSEvent) { setHover(nil) }
-
-    private func setHover(_ hit: TreemapWorld.Tile?) {
-        guard hit != nil || hovered != nil || shownHover != nil else { return }
-        hovered = hit
-        overlayLayer.setNeedsDisplay()
-        let info = hit.map(hoverInfo(for:))
-        guard info != shownHover else { return }
-        shownHover = info
-        onHover?(info)
-    }
-
-    /// The map can change under a still pointer (wheel zoom, live refresh, a
-    /// deletion), and AppKit only reports pointers that move: look again. Deferred
-    /// because a rebuild runs inside SwiftUI's own update, where the pill's state
-    /// must not be written.
-    private func scheduleHoverRefresh() {
-        guard !hoverRefreshScheduled else { return }
-        hoverRefreshScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.hoverRefreshScheduled = false
-            self.setHover(self.tileUnderPointer())
+    /// Colour, `w` being the dimming.
+    var paint: SIMD4<Float> {
+        get { SIMD4<Float>(color.x, color.y, color.z, size.w) }
+        set {
+            color = SIMD4<Float>(newValue.x, newValue.y, newValue.z, 1)
+            size.w = newValue.w
         }
     }
 
-    private func tileUnderPointer() -> TreemapWorld.Tile? {
-        guard let window, window.isKeyWindow, !camAnimating else { return nil }
-        let p = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        return bounds.contains(p) ? tileAt(p) : nil
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        guard !camAnimating else { return }   // let a running camera flight finish
-        let tile = tileAt(convert(event.locationInWindow, from: nil))
-        if event.clickCount >= 2 {
-            // Double-click: open a file tile, dive into a folder tile (an animated
-            // camera fit via the controller round-trip), or pull back on a leaf/gap.
-            guard let controller else { return }
-            if let tile {
-                if let file = tile.file {
-                    if let base = controller.path(for: tile.node) {
-                        controller.openItem((base == "/" ? "/" : base + "/") + file.name)
-                    }
-                } else if tile.node.isDirectory {
-                    controller.zoom(into: tile.node)   // apply() flies the camera there
-                } else {
-                    controller.zoomOut()
-                }
-            } else {
-                controller.zoomOut()
-            }
-        } else if let tile {
-            controller?.reveal(tile.node)
-        }
-    }
-
-    private func hoverInfo(for tile: TreemapWorld.Tile) -> HoverInfo {
-        if let file = tile.file {
-            return HoverInfo(title: file.name, isDirectory: false,
-                             sizeText: Self.sizeText(onDisk: file.size, divergence: file.divergence),
-                             typeName: mapTypeName(file: file, node: tile.node, isFileBlock: false))
-        }
-        let node = tile.node
-        let divergence = tile.isFileBlock ? nil : node.divergence
-        // A files block is a part of the folder, and its size only that part's.
-        return HoverInfo(title: tile.isFileBlock ? "Files in \(hoverPath(node))" : hoverPath(node),
-                         isDirectory: node.isDirectory && !tile.isFileBlock,
-                         sizeText: Self.sizeText(
-                            onDisk: tile.isFileBlock ? node.directFilesPhysical : node.sizeOnDisk,
-                            divergence: divergence),
-                         typeName: mapTypeName(file: nil, node: node, isFileBlock: tile.isFileBlock),
-                         verdict: controller?.verdict(for: node))
-    }
-
-    /// "75 MB · 512 GB apparent (sparse)" when the tile hides a divergence;
-    /// plain on-disk size otherwise.
-    private static func sizeText(onDisk: Int64, divergence: SizeDivergence?) -> String {
-        guard let d = divergence else { return Format.bytes(onDisk) }
-        return "\(Format.bytes(onDisk)) · \(Format.bytes(d.apparent)) apparent (\(d.label))"
-    }
-
-    /// Path of a node relative to the current zoom root — so identical folder names
-    /// (`Caches`, `node_modules`) are distinguishable on hover.
-    private func hoverPath(_ node: FSNode) -> String {
-        guard let zoom = zoomRoot, node !== zoom else { return node.name }
-        var parts: [String] = []
-        var cur: FSNode? = node
-        while let n = cur, n !== zoom { parts.append(n.name); cur = n.parent }
-        return parts.reversed().joined(separator: "/")
-    }
-
-    // MARK: Context menu
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        guard !camAnimating else { return nil }   // no context menu mid-flight
-        let p = convert(event.locationInWindow, from: nil)
-        guard let tile = tileAt(p), let controller else { return nil }
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        if let file = tile.file {
-            MapContextMenu.addFileItems(menu, fileName: file.name, node: tile.node, controller: controller)
-        } else {
-            MapContextMenu.addDirectoryItems(menu, node: tile.node, controller: controller,
-                                             standsForFolder: !tile.isFileBlock,
-                                             reportError: { [weak self] in self?.reportError?($0) })
-        }
-        return menu.numberOfItems > 0 ? menu : nil
+    func mixed(with end: TileInstance, _ t: Float) -> TileInstance {
+        TileInstance(origin: origin + (end.origin - origin) * t, size: size + (end.size - size) * t,
+                     color: color + (end.color - color) * t)
     }
 }

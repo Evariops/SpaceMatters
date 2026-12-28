@@ -366,7 +366,12 @@ private struct MapModePicker: View {
         .pickerStyle(.segmented)
         .fixedSize()
         .accessibilityLabel("Map style")
-        .help("Map style: treemap or sunburst — same scan, no re-scan when switching")
+        .help("""
+            Treemap or sunburst: two maps of the same scan.
+            Double-click a folder to dive in; the Go menu has Back and Zoom Out.
+            Scroll or drag to move, pinch or turn the wheel to zoom.
+            Click to select, click again or press Esc to clear the selection.
+            """)
     }
 }
 
@@ -381,6 +386,16 @@ private struct Breadcrumb: View {
     var body: some View {
         let path = controller.zoomPath
         HStack(spacing: 4) {
+            Button(action: controller.goBack) {
+                Image(systemName: "chevron.left").font(theme.font(11, .semibold))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(controller.canGoBack ? theme.accent : theme.textSecondary.opacity(0.4))
+            .disabled(!controller.canGoBack)
+            .help("Back to the previous folder (Go menu)")
+            .accessibilityLabel("Back")
+            .padding(.trailing, 4)
+
             Button(action: controller.zoomOut) {
                 Image(systemName: "arrow.up.left").font(theme.font(11, .semibold))
             }
@@ -388,7 +403,6 @@ private struct Breadcrumb: View {
             .foregroundStyle(controller.canZoomOut ? theme.accent : theme.textSecondary.opacity(0.4))
             .disabled(!controller.canZoomOut)
             .help("Zoom out (⌘↑)")
-            .keyboardShortcut(.upArrow, modifiers: .command)
             .accessibilityLabel("Zoom out")
 
             if let root = path.first {
@@ -415,7 +429,8 @@ private struct Breadcrumb: View {
 
             Spacer(minLength: 8)
 
-            if let sel = controller.selection {
+            // With nothing selected, what the whole map shows.
+            if let sel = controller.selection ?? controller.zoomRoot {
                 // On-disk is the number; a notable apparent-size gap (sparse
                 // image, compressed content) is spelled out instead of hidden.
                 if let d = sel.divergence {

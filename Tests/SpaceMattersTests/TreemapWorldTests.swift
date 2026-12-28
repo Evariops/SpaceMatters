@@ -30,7 +30,7 @@ import Foundation
                        scale: CGFloat = 1,
                        visible: CGRect? = nil) -> TreemapWorld.BuildResult {
         world.build(root: root, visible: visible ?? world.worldBounds,
-                    scale: (sx: scale, sy: scale), needsRegions: true, files: { _ in [] })
+                    scale: (sx: scale, sy: scale), files: { _ in [] })
     }
 
     // The world is viewport-independent: two builds with different cameras give
@@ -55,11 +55,11 @@ import Foundation
         }
         // worldRect(of:) composes to the same geometry the build emits.
         let aRect = world.worldRect(of: a, root: root)
-        let aRegion = full.regions[ObjectIdentifier(a)]
-        #expect(aRect != nil && aRegion != nil)
-        if let aRect, let aRegion {
-            #expect(abs(aRect.minX - aRegion.minX) < 1e-9)
-            #expect(abs(aRect.width - aRegion.width) < 1e-9)
+        let aTile = full.tiles.first { $0.node === a && !$0.isFileBlock }?.rect
+        #expect(aRect != nil && aTile != nil)
+        if let aRect, let aTile {
+            #expect(abs(aRect.minX - aTile.minX) < 1e-9)
+            #expect(abs(aRect.width - aTile.width) < 1e-9)
         }
     }
 
@@ -90,7 +90,7 @@ import Foundation
     // LOD: a scale too small to matter aggregates children; zooming in expands
     // them; sitting back in the hysteresis band keeps the expansion.
     @Test func lodExpansionFollowsProjectedSizeWithHysteresis() {
-        let (root, _, _) = makeTree()
+        let (root, a, _) = makeTree()
         let world = TreemapWorld()
         world.sync(root: root, version: 1)
 
@@ -102,10 +102,11 @@ import Foundation
         // The underlay comes first — children paint over it.
         #expect(coarse.tiles.first?.node === root)
 
-        // At scale 1 the children are hundreds of points wide → expanded (here
-        // they're leaves, so they stay single tiles — but regions carry them).
+        // At scale 1 the children are hundreds of points wide → expanded: each
+        // leaf is painted under the block of its own files.
         let fine = build(world, root: root, scale: 1)
-        #expect(fine.regions[ObjectIdentifier(root)] != nil)
+        #expect(fine.tiles.contains { $0.node === a && $0.isUnderlay })
+        #expect(fine.tiles.contains { $0.node === a && $0.isFileBlock })
 
         // Hysteresis: expansion state persists inside the band. Build at an
         // in-between scale twice; the expanded set must not flap.
@@ -127,7 +128,7 @@ import Foundation
         ]
         // Only the root's listing resolves; the leaf folders stay aggregate blocks.
         let result = world.build(root: root, visible: world.worldBounds,
-                                 scale: (sx: 50, sy: 50), needsRegions: false,
+                                 scale: (sx: 50, sy: 50),
                                  files: { node in node === root ? files : [] })
         let fileTiles = result.tiles.filter { $0.file != nil }
         #expect(fileTiles.count == 2)
@@ -141,10 +142,83 @@ import Foundation
         let freshWorld = TreemapWorld()
         freshWorld.sync(root: root, version: 1)
         let pending = freshWorld.build(root: root, visible: freshWorld.worldBounds,
-                                       scale: (sx: 50, sy: 50), needsRegions: false,
+                                       scale: (sx: 50, sy: 50),
                                        files: { _ in nil })
         #expect(pending.pendingFiles)
         #expect(pending.tiles.contains { $0.isFileBlock })
+    }
+
+    // SPEC-05: a folder's own files become tiles once it is large on screen; a
+    // sub-folder beside them stays one tile, and nothing is left over when every
+    // file is listed. From further away, they are a single block.
+    @Test func filesRefineInTheirFolderOnly() {
+        let root = FSNode(name: "root", parent: nil)
+        let sub = FSNode(name: "sub", parent: root)
+        // `sub` carries an aggregate size but no direct files of its own, so it
+        // stays a single tile — isolating the refinement of the root's files.
+        sub.aggPhysical.store(500, ordering: .relaxed)
+        root.finishScan(children: [sub], filesLogical: 400, filesPhysical: 400, fileCount: 2)
+        root.aggPhysical.store(900, ordering: .relaxed) // 400 direct + 500 sub
+        let files = [FileTileInfo(name: "a.png", size: 300, extName: ".png"),
+                     FileTileInfo(name: "b.png", size: 100, extName: ".png")]
+        let world = TreemapWorld()
+        world.sync(root: root, version: 1)
+        func tiles(scale: CGFloat) -> [TreemapWorld.Tile] {
+            world.build(root: root, visible: world.worldBounds, scale: (sx: scale, sy: scale),
+                        files: { $0 === root ? files : [] }).tiles
+        }
+
+        let refined = tiles(scale: 1)
+        #expect(Set(refined.compactMap { $0.file?.name }) == ["a.png", "b.png"])
+        #expect(refined.filter { $0.file != nil }.count == 2)
+        #expect(refined.contains { $0.node === sub && $0.file == nil && !$0.isUnderlay })
+        #expect(!refined.contains { $0.isFileBlock && !$0.isUnderlay })
+
+        let overview = tiles(scale: 0.1)
+        #expect(overview.allSatisfy { $0.file == nil })
+        #expect(overview.filter { $0.isFileBlock }.count == 1)
+    }
+
+    // A listing stops at the largest files. What it leaves out keeps its own tile,
+    // or each listed file would be drawn larger than it is.
+    @Test func unlistedFilesKeepTheirShare() {
+        let root = FSNode(name: "photos", parent: nil)
+        root.finishScan(children: [], filesLogical: 1000, filesPhysical: 1000, fileCount: 100)
+        root.aggPhysical.store(1000, ordering: .relaxed)
+        let listed = (0..<4).map { FileTileInfo(name: "\($0).raw", size: 100, extName: ".raw") }
+        let world = TreemapWorld()
+        world.sync(root: root, version: 1)
+        let tiles = world.build(root: root, visible: world.worldBounds, scale: (sx: 1, sy: 1),
+                                files: { _ in listed }).tiles.filter { !$0.isUnderlay }
+        #expect(tiles.count == 5)
+        let whole = world.worldBounds.width * world.worldBounds.height
+        for tile in tiles {
+            let bytes = tile.file?.size ?? tile.unlistedBytes
+            #expect(abs(tile.rect.width * tile.rect.height / whole - CGFloat(bytes) / 1000) < 1e-9)
+        }
+        let rest = tiles.filter { $0.file == nil }
+        #expect(rest.count == 1)
+        #expect(rest.first?.isFileBlock == true && rest.first?.unlistedBytes == 600)
+
+        // The rest and the block it is in are two tiles of one folder: the morph,
+        // which goes by name, must not take one for the other.
+        let all = world.build(root: root, visible: world.worldBounds, scale: (sx: 1, sy: 1),
+                              files: { _ in listed }).tiles
+        #expect(Set(all.map(TreemapWorld.TileKey.init)).count == all.count)
+    }
+
+    // Every file is listed, and they have grown since the folder was read: there is
+    // no other file, whatever the difference.
+    @Test func aCompleteListingLeavesNoRest() {
+        let root = FSNode(name: "logs", parent: nil)
+        root.finishScan(children: [], filesLogical: 1000, filesPhysical: 1000, fileCount: 2)
+        root.aggPhysical.store(1000, ordering: .relaxed)
+        let half = [FileTileInfo(name: "a.log", size: 300, extName: ".log"),
+                    FileTileInfo(name: "b.log", size: 200, extName: ".log")]
+        #expect(TreemapLayout.unlistedBytes(of: root, listing: half) == 0)
+        #expect(TreemapLayout.unlistedBytes(of: root, listing: Array(half.prefix(1))) == 700)
+        let over = [FileTileInfo(name: "a.log", size: 5000, extName: ".log")]
+        #expect(TreemapLayout.unlistedBytes(of: root, listing: over) == 0)
     }
 
     // Cumulative drift can't produce slivers: many small weight steps (each a
@@ -200,6 +274,235 @@ import Foundation
         }
     }
 
+    // Sending the camera to a folder shows some of its neighbours: the pane has
+    // another shape. The breadcrumb must still say that folder, not an ancestor.
+    @Test func focusNodeIsTheFolderTheCameraWasSentTo() {
+        let (root, folders) = makeDeepTree()
+        let world = TreemapWorld()
+        world.sync(root: root, version: 1)
+        var framed = 0
+        for folder in folders {
+            guard let rect = world.worldRect(of: folder, root: root) else { Issue.record("no rect"); continue }
+            let view = world.framing(of: rect)
+            // A folder as tall as the world is seen through a view of the world.
+            guard view != world.worldBounds else { continue }
+            framed += 1
+            #expect(world.focusNode(root: root, visible: view, current: folder) === folder)
+            // Nor does a nudge change what one is looking at.
+            let nudged = view.offsetBy(dx: view.width * 0.02, dy: -view.height * 0.02)
+            #expect(world.focusNode(root: root, visible: nudged, current: folder) === folder)
+            // Coming from elsewhere, a folder its parent hides behind says the parent.
+            if let above = folder.parent, let outer = world.worldRect(of: above, root: root),
+               world.framing(of: outer).width > view.width * 1.01 {
+                #expect(world.focusNode(root: root, visible: view) === folder)
+            }
+        }
+        #expect(framed >= 2)
+        // Half on one folder and half on the next: neither, what holds both.
+        let (a, b) = (folders[0], folders[1])
+        if let ra = world.worldRect(of: a, root: root), let rb = world.worldRect(of: b, root: root) {
+            let side = min(ra.width, ra.height, rb.width, rb.height) * 0.5
+            let edge = ra.maxX <= rb.minX + 1e-6
+                ? CGPoint(x: ra.maxX, y: max(ra.minY, rb.minY) + side / 2)
+                : CGPoint(x: max(ra.minX, rb.minX) + side / 2, y: ra.maxY)
+            let between = CGRect(x: edge.x - side / 2, y: edge.y - side / 2, width: side, height: side)
+            #expect(world.focusNode(root: root, visible: between) === root)
+        }
+    }
+
+    // Framed, a wide and short folder at the edge of the world is not in the middle
+    // of the view: the camera stops at the edge. It is still what the view is about.
+    @Test func focusNodeKeepsAFolderAtTheEdge() throws {
+        let root = FSNode(name: "root", parent: nil)
+        let folders = [("tall", 500), ("wide", 440), ("strip", 60)].map { name, bytes -> FSNode in
+            let folder = FSNode(name: name, parent: root)
+            folder.finishScan(children: [], filesLogical: Int64(bytes), filesPhysical: Int64(bytes), fileCount: 1)
+            folder.aggPhysical.store(Int64(bytes), ordering: .relaxed)
+            return folder
+        }
+        root.finishScan(children: folders, filesLogical: 0, filesPhysical: 0, fileCount: 0)
+        root.aggPhysical.store(1000, ordering: .relaxed)
+        let world = TreemapWorld()
+        world.sync(root: root, version: 1)
+        let strip = folders[2]
+        let rect = try #require(world.worldRect(of: strip, root: root))
+        let view = world.framing(of: rect)
+        #expect(!rect.contains(CGPoint(x: view.midX, y: view.midY)))   // what this is about
+        #expect(world.focusNode(root: root, visible: view, current: strip) === strip)
+        // Until the camera leaves it for good: up, for its neighbour, or away.
+        #expect(world.focusNode(root: root, visible: world.worldBounds, current: strip) === root)
+        let next = try #require(world.worldRect(of: folders[1], root: root))
+        #expect(world.focusNode(root: root, visible: world.framing(of: next), current: strip) === folders[1])
+        #expect(world.focusNode(root: root, visible: next.insetBy(dx: next.width / 4, dy: next.height / 4),
+                                current: strip) === folders[1])
+    }
+
+    /// root ── a (500) ⊃ a/x (300) ⊃ a/x/y (200) ; b (400), each with files.
+    private func makeDeepTree() -> (root: FSNode, folders: [FSNode]) {
+        let root = FSNode(name: "root", parent: nil)
+        let a = FSNode(name: "a", parent: root), b = FSNode(name: "b", parent: root)
+        let x = FSNode(name: "x", parent: a), y = FSNode(name: "y", parent: x)
+        func fill(_ node: FSNode, _ children: [FSNode], own: Int64, total: Int64) {
+            node.finishScan(children: children, filesLogical: own, filesPhysical: own, fileCount: 1)
+            node.aggPhysical.store(total, ordering: .relaxed)
+        }
+        fill(y, [], own: 200, total: 200)
+        fill(x, [y], own: 100, total: 300)
+        fill(a, [x], own: 200, total: 500)
+        fill(b, [], own: 400, total: 400)
+        fill(root, [a, b], own: 100, total: 1000)
+        return (root, [a, b, x, y])
+    }
+
+    // The map moves when the data does. The camera has to follow the folder it is
+    // on, or deleting something in it leaves one looking at its neighbours.
+    @Test func cameraFollowsItsFolderWhenTheMapMoves() {
+        let root = FSNode(name: "root", parent: nil)
+        let work = FSNode(name: "work", parent: root)
+        let kids = (0..<6).map { FSNode(name: "k\($0)", parent: work) }
+        let others = (0..<5).map { FSNode(name: "o\($0)", parent: root) }
+        for (i, kid) in kids.enumerated() { kid.aggPhysical.store(i == 0 ? 600 : 80, ordering: .relaxed) }
+        for (i, other) in others.enumerated() { other.aggPhysical.store(Int64(900 - i * 150), ordering: .relaxed) }
+        work.finishScan(children: kids, filesLogical: 0, filesPhysical: 0, fileCount: 0)
+        work.aggPhysical.store(1000, ordering: .relaxed)
+        root.finishScan(children: [work] + others, filesLogical: 0, filesPhysical: 0, fileCount: 0)
+        root.aggPhysical.store(4000, ordering: .relaxed)
+        let world = TreemapWorld()
+        world.sync(root: root, version: 1)
+        guard let before = world.worldRect(of: work, root: root) else { Issue.record("no rect"); return }
+        // One camera on the whole folder, one on a corner of it.
+        let whole = WorldCamera(rect: world.framing(of: before))
+        let corner = WorldCamera(rect: CGRect(x: before.minX + before.width * 0.05, y: before.minY + before.height * 0.6,
+                                              width: before.width * 0.3, height: before.height * 0.3))
+
+        work.removeChild(kids[0])
+        work.aggPhysical.store(400, ordering: .relaxed)
+        root.aggPhysical.store(3400, ordering: .relaxed)
+        world.sync(root: root, version: 2)
+        guard let after = world.worldRect(of: work, root: root) else { Issue.record("no rect"); return }
+        #expect(!before.insetBy(dx: 1, dy: 1).contains(CGPoint(x: after.midX, y: after.midY))
+                || after.width < before.width * 0.9 || after.height < before.height * 0.9)   // it did move
+
+        func share(_ view: CGRect, of folder: CGRect) -> CGFloat {
+            let shown = view.intersection(folder)
+            return shown.isNull ? 0 : shown.width * shown.height / (view.width * view.height)
+        }
+        #expect(whole.isNearly(world.framing(of: before)))
+        #expect(!corner.isNearly(world.framing(of: before)))
+        let followed = corner.following(before, to: after)
+        #expect(share(followed, of: after) > 0.999)
+        // Same share of the folder, same proportions on screen.
+        #expect(abs(followed.width * followed.height / (after.width * after.height) - 0.09) < 1e-6)
+        #expect(abs(followed.width / followed.height - corner.rect.width / corner.rect.height) < 1e-6)
+    }
+
+    @Test func followingKeepsItsInvariants() {
+        let old = CGRect(x: 100, y: 100, width: 200, height: 100)
+        // Nothing moved: neither does the camera, wherever it is.
+        for rect in [CGRect(x: 120, y: 110, width: 50, height: 30), CGRect(x: 0, y: 0, width: 800, height: 500)] {
+            let same = WorldCamera(rect: rect).following(old, to: old)
+            #expect(abs(same.minX - rect.minX) < 1e-9 && abs(same.width - rect.width) < 1e-9)
+            #expect(abs(same.minY - rect.minY) < 1e-9 && abs(same.height - rect.height) < 1e-9)
+        }
+        // A folder turned from wide to narrow: the view of it is still centred on it.
+        let wide = WorldCamera(rect: CGRect(x: 110, y: 105, width: 180, height: 90))
+        let narrow = CGRect(x: 500, y: 300, width: 50, height: 400)
+        let view = wide.following(old, to: narrow)
+        #expect(abs(view.midX - narrow.midX) < 1e-9)
+        #expect(view.minY >= narrow.minY && view.maxY <= narrow.maxY)
+        // Another shape for the world gives the viewport that shape.
+        #expect(abs({ $0.width / $0.height }(wide.following(old, to: narrow, aspect: 2.5)) - 2.5) < 1e-9)
+        // A folder without an area anchors nothing.
+        #expect(wide.following(.zero, to: narrow) == wide.rect)
+        #expect(wide.following(old, to: .zero) == wide.rect)
+    }
+
+    // Pairs by name, in any order, whether the lists part or not.
+    @Test func pairingFindsWhatBothListsHave() {
+        func pairs(_ old: [String], _ new: [String]) -> [Int?] {
+            var pairing = TilePairing(count: old.count) { old[$0] }
+            return new.map { pairing.index(of: $0) }
+        }
+        #expect(pairs(["a", "b", "c"], ["a", "b", "c"]) == [0, 1, 2])
+        #expect(pairs(["a", "b", "c", "d"], ["a", "x", "c", "d", "b"]) == [0, nil, 2, 3, 1])
+        #expect(pairs([], ["a"]) == [nil])
+        #expect(pairs(["a", "b"], []) == [])
+    }
+
+    // A tile that was not on screen moves with the folder it is in; one that was
+    // comes from where it was.
+    @Test func newTilesMoveWithTheirFolder() {
+        let (root, folders) = makeDeepTree()
+        let world = TreemapWorld()
+        world.sync(root: root, version: 1)
+        let tiles = build(world, root: root, scale: 1).tiles
+        let (a, x) = (folders[0], folders[2])
+        #expect(tiles.contains { $0.node === x })
+        // The map as it is, except that `a` was half the size, in a corner.
+        func shrunk(_ r: CGRect) -> CGRect {
+            CGRect(x: r.minX / 2, y: r.minY / 2, width: r.width / 2, height: r.height / 2)
+        }
+        let shown: [CGRect?] = tiles.map { tile in
+            if tile.node === a, !tile.isFileBlock { return shrunk(tile.rect) }
+            var node: FSNode? = tile.node
+            while let n = node, n !== a { node = n.parent }
+            return node == nil ? tile.rect : nil
+        }
+        let origins = TreemapWorld.origins(of: tiles, shown: shown)
+        for (i, tile) in tiles.enumerated() {
+            var expected = tile.rect
+            var node: FSNode? = tile.node
+            while let n = node, n !== a { node = n.parent }
+            if node != nil { expected = shrunk(tile.rect) }
+            #expect(abs(origins[i].minX - expected.minX) < 1e-6 && abs(origins[i].maxY - expected.maxY) < 1e-6)
+        }
+        // Nothing around it, nothing to follow: in place.
+        #expect(TreemapWorld.origins(of: Array(tiles.prefix(1)), shown: [nil]) == [tiles[0].rect])
+    }
+
+    // Each detail knows what stands for it from further away.
+    @Test func detailsKnowTheirCover() {
+        let (root, _) = makeDeepTree()
+        let world = TreemapWorld()
+        world.sync(root: root, version: 1)
+        let coarse = build(world, root: root, scale: 0.02).tiles
+        let fine = build(world, root: root, scale: 1).tiles
+        #expect(fine.count > coarse.count)
+        func holds(_ outer: CGRect, _ r: CGRect) -> Bool {
+            r.minX > outer.minX - 1e-6 && r.maxX < outer.maxX + 1e-6
+                && r.minY > outer.minY - 1e-6 && r.maxY < outer.maxY + 1e-6
+        }
+        var hidden = 0
+        var cover = TileCover(count: coarse.count) { TreemapWorld.TileKey(coarse[$0]) }
+        for tile in fine {
+            let i = cover.index(of: TreemapWorld.TileKey(tile), group: .init(blockOf: tile), depth: tile.depth)
+            guard let i else { Issue.record("no cover for \(tile.node.name)"); continue }
+            if coarse.contains(where: { TreemapWorld.TileKey($0) == TreemapWorld.TileKey(tile) }) {
+                #expect(TreemapWorld.TileKey(coarse[i]) == TreemapWorld.TileKey(tile))
+                continue
+            }
+            hidden += 1
+            // The cover is there, around the tile, and no deeper folder is.
+            #expect(holds(coarse[i].rect, tile.rect))
+            #expect(!coarse.contains { $0.depth > coarse[i].depth && holds($0.rect, tile.rect) })
+        }
+        #expect(hidden >= 2)
+    }
+
+    // Marking a folder paints everything in it, up to the next mark below.
+    @Test func marksAreInherited() {
+        let (root, folders) = makeDeepTree()
+        let (a, b, x, y) = (folders[0], folders[1], folders[2], folders[3])
+        let marks = [ObjectIdentifier(a): "review", ObjectIdentifier(y): "keep"]
+        var inherited = InheritedMark { marks[ObjectIdentifier($0)] }
+        #expect(inherited.mark(for: root) == nil)
+        #expect(inherited.mark(for: x) == "review")
+        #expect(inherited.mark(for: y) == "keep")
+        #expect(inherited.mark(for: b) == nil)
+        #expect(inherited.mark(for: a) == "review")
+        #expect(inherited.mark(for: x) == "review")
+    }
+
     // Camera invariants: view↔world roundtrip, and zoom keeps the anchor fixed.
     @Test func cameraMathHoldsItsInvariants() {
         var cam = WorldCamera(rect: CGRect(x: 100, y: 50, width: 800, height: 500))
@@ -238,7 +541,7 @@ import Foundation
 
     /// The file names drawn for `root`'s own block, when `files` answers `listing`.
     private func drawnFiles(_ world: TreemapWorld, root: FSNode, listing: [FileTileInfo]) -> [String] {
-        world.build(root: root, visible: world.worldBounds, scale: (sx: 50, sy: 50), needsRegions: false,
+        world.build(root: root, visible: world.worldBounds, scale: (sx: 50, sy: 50),
                     files: { node in node === root ? listing : [] })
             .tiles.compactMap { $0.file?.name }
     }

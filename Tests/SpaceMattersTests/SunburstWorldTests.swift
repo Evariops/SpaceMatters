@@ -296,6 +296,35 @@ import Foundation
         #expect(drawn([FileTileInfo(name: "new.iso", size: 100, extName: ".iso")]) == ["new.iso"])
     }
 
+    // A listing stops at the largest files: what it leaves out closes the block, at
+    // its own share, with the files too small to draw.
+    @Test func unlistedFilesKeepTheirShare() {
+        let root = FSNode(name: "photos", parent: nil)
+        root.finishScan(children: [], filesLogical: 1000, filesPhysical: 1000, fileCount: 100)
+        root.aggPhysical.store(1000, ordering: .relaxed)
+        let listed = (0..<4).map { FileTileInfo(name: "\($0).raw", size: 100, extName: ".raw") }
+        func ring(_ listing: [FileTileInfo], scale: CGFloat) -> [SunburstWorld.Arc] {
+            let world = SunburstWorld()
+            world.sync(root: root, version: 1)
+            return world.build(root: root, visible: world.worldBounds, scale: scale, needsSpans: false,
+                               files: { _ in listing }).arcs
+        }
+        let arcs = ring(listed, scale: 50)
+        #expect(arcs.count == 5)
+        for arc in arcs {
+            let bytes = arc.file?.size ?? arc.tailBytes
+            #expect(abs((arc.a1 - arc.a0) / twoPi - Double(bytes) / 1000) < 1e-9)
+        }
+        #expect(arcs.last?.isFileBlock == true && arcs.last?.isTail == true && arcs.last?.tailBytes == 600)
+        #expect(abs((arcs.last?.a1 ?? 0) - (SunburstWorld.startAngle + twoPi)) < 1e-9)
+
+        // Too small to draw and not listed: one remainder for both.
+        root.adjustDirectFiles(logical: 1 << 40, physical: 1 << 40, count: 0)
+        let merged = ring(listed + [FileTileInfo(name: "film.mov", size: 1 << 40, extName: ".mov")], scale: 50)
+        #expect(merged.compactMap { $0.file?.name } == ["film.mov"])
+        #expect(merged.count == 2 && merged.last?.tailBytes == 1000)
+    }
+
     // A folder that grows a little keeps its place in the ring (ε), which may be
     // after siblings too small to draw: it gets its own arc there, and the ring
     // still closes around it.

@@ -28,6 +28,18 @@ struct TileInstance {
     var size: SIMD4<Float>
     /// Straight sRGB RGBA (opaque; alpha = 1).
     var color: SIMD4<Float>
+
+    /// Whether nobody could tell this tile from `other` on screen, `scale` being
+    /// the points per world unit on each axis: a quarter of a point, less than a
+    /// step of an 8-bit colour. Both are relative to the same origin.
+    func looksLike(_ other: TileInstance, scale: (sx: CGFloat, sy: CGFloat)) -> Bool {
+        let unit = SIMD4<Float>(Float(scale.sx), 0, Float(scale.sy), 0)
+        let start = (origin - other.origin) * unit
+        let end = start + (size - other.size) * unit
+        let paint = color - other.color
+        return max(abs(start.x), abs(start.z), abs(end.x), abs(end.z)) < 0.25
+            && max(abs(paint.x), abs(paint.y), abs(paint.z), abs(size.w - other.size.w)) < 1 / 255
+    }
 }
 
 /// View × projection, as a single matrix. Today an orthographic top-down camera;
@@ -88,11 +100,21 @@ final class TreemapMetalRenderer {
     private var depthTexture: MTLTexture?
     private var attachmentSize = CGSize.zero
 
+    /// The one renderer of the process, shared by every view that draws with it, or
+    /// `nil` where Metal is unusable: the map then says so instead of silently
+    /// degrading. Asking for it the first time compiles the shader, which takes
+    /// long enough to be felt: `prepare` does it ahead, off the main thread.
+    static let shared = TreemapMetalRenderer()
+
+    /// Have the shader ready before a map is asked for. Whoever needs it meanwhile
+    /// waits for this one instead of compiling it again.
+    static func prepare() { _ = shared }
+
     init?() {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else { return nil }
 
-        // SwiftPM (no Xcode Metal build step) → compile the shader source at launch.
+        // SwiftPM (no Xcode Metal build step) → compile the shader source here.
         guard let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
               let vfn = library.makeFunction(name: "treemapVertex"),
               let ffn = library.makeFunction(name: "treemapFragment") else { return nil }
@@ -144,8 +166,8 @@ final class TreemapMetalRenderer {
     private func copy(_ data: [TileInstance], into store: inout MTLBuffer?, slot: Int) -> MTLBuffer? {
         let needed = data.count * MemoryLayout<TileInstance>.stride
         if store == nil || store!.length < needed {
-            // Grow with headroom so a slowly-growing tile count doesn't reallocate every frame.
-            store = device.makeBuffer(length: max(needed, 4096), options: .storageModeShared)
+            // Grow with headroom: during a scan the count grows a little every time.
+            store = device.makeBuffer(length: max(needed + needed / 4, 4096), options: .storageModeShared)
         }
         guard let buffer = store else { return nil }
         data.withUnsafeBytes { raw in
@@ -259,7 +281,7 @@ final class TreemapMetalRenderer {
         attachmentSize = size
     }
 
-    // MARK: - Shader (MSL, compiled at launch)
+    // MARK: - Shader (MSL, compiled by `init`)
 
     private static let shaderSource = """
     #include <metal_stdlib>

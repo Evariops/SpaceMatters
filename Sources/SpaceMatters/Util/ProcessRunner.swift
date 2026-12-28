@@ -203,10 +203,11 @@ enum ProcessRunner {
         inherited: [String: String] = ProcessInfo.processInfo.environment, home: String = NSHomeDirectory()
     ) -> [String: String] {
         var seen: Set<String> = []
-        let folders = (inherited["PATH"] ?? "").split(separator: ":").map(String.init)
-            // A tool installed out of the way usually has its own helpers beside it.
-            + [(executable as NSString).deletingLastPathComponent]
-            + toolFolders(home: home) + ["/usr/sbin", "/sbin"]
+        var folders: [String] = (inherited["PATH"] ?? "").split(separator: ":").map(String.init)
+        // A tool installed out of the way usually has its own helpers beside it.
+        folders.append((executable as NSString).deletingLastPathComponent)
+        folders += toolFolders(home: home)
+        folders += ["/usr/sbin", "/sbin"]
         let path = folders.filter { !$0.isEmpty && seen.insert($0).inserted }.joined(separator: ":")
         return inherited.merging(["PATH": path]) { _, ours in ours }
             .merging(environment ?? [:]) { _, callers in callers }

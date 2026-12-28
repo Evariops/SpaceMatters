@@ -52,6 +52,130 @@ struct WorldCamera: Equatable {
         rect.origin.x -= delta.width / sx
         rect.origin.y -= delta.height / sy
     }
+
+    /// The viewport that shows of a folder what this one shows, once the folder has
+    /// moved from `old` to `new`: the same share of it, around the same point of it.
+    /// What was entirely inside the folder stays inside. `aspect` is the shape the
+    /// viewport takes, its own unless the world was re-shaped with the folder.
+    func following(_ old: CGRect, to new: CGRect, aspect: CGFloat? = nil) -> CGRect {
+        guard old.width > 0, old.height > 0, new.width > 0, new.height > 0,
+              rect.width > 0, rect.height > 0 else { return rect }
+        let share = (rect.width / old.width) * (rect.height / old.height)
+        let shape = aspect ?? rect.width / rect.height
+        let w = sqrt(share * new.width * new.height * shape)
+        let h = w / shape
+        var r = CGRect(x: new.minX + (rect.midX - old.minX) / old.width * new.width - w / 2,
+                       y: new.minY + (rect.midY - old.minY) / old.height * new.height - h / 2,
+                       width: w, height: h)
+        guard old.insetBy(dx: -old.width * 1e-6, dy: -old.height * 1e-6).contains(rect) else { return r }
+        // A folder that changed shape can be too narrow for the same view of it.
+        r.origin.x = w <= new.width ? min(max(r.minX, new.minX), new.maxX - w) : new.midX - w / 2
+        r.origin.y = h <= new.height ? min(max(r.minY, new.minY), new.maxY - h) : new.midY - h / 2
+        return r
+    }
+
+    /// Whether this viewport is `other`, give or take what a floating-point round
+    /// trip or a one-pixel nudge makes of it.
+    func isNearly(_ other: CGRect) -> Bool {
+        let dx = other.width * 0.005, dy = other.height * 0.005
+        return abs(rect.minX - other.minX) <= dx && abs(rect.maxX - other.maxX) <= dx
+            && abs(rect.minY - other.minY) <= dy && abs(rect.maxY - other.maxY) <= dy
+    }
+}
+
+/// Finds what a new draw list has in common with the one on screen, for a morph.
+/// Both come from the same depth-first walk, so what follows a tile usually still
+/// follows it: the table of the whole list is only built where the two part.
+struct TilePairing<Key: Hashable> {
+    private let count: Int
+    private let key: (Int) -> Key
+    private var next = 0
+    private var table: [Key: Int]?
+
+    /// `key` names the tile at an index of the list on screen.
+    init(count: Int, key: @escaping (Int) -> Key) {
+        self.count = count
+        self.key = key
+    }
+
+    /// Where the list on screen has this tile. Ask in the order of the new list.
+    mutating func index(of wanted: Key) -> Int? {
+        if next < count, key(next) == wanted {
+            next += 1
+            return next - 1
+        }
+        if table == nil {
+            var built: [Key: Int] = [:]
+            built.reserveCapacity(count)
+            for i in 0..<count { built[key(i)] = i }
+            table = built
+        }
+        guard let i = table?[wanted] else { return nil }
+        next = i + 1
+        return i
+    }
+}
+
+/// What a coarser view of the same world shows where each tile of a finer one is.
+/// Details can then come out of what is on screen during a flight, and sink back
+/// into it, instead of popping.
+struct TileCover<Key: Hashable> {
+    private var table: [Key: Int] = [:]
+    /// The answer for the last folder met at each depth: both lists are walked
+    /// depth first, so the one above a tile is the one around it.
+    private var around: [Int?] = []
+
+    /// `key` names the tile at an index of the coarser list.
+    init(count: Int, key: (Int) -> Key) {
+        table.reserveCapacity(count)
+        for i in 0..<count { table[key(i)] = i }
+    }
+
+    /// The coarser tile standing for `wanted`: itself, else `group` (the block its
+    /// file is in, the merged tail of its ring), else what stands for its folder.
+    /// Ask in the order of the finer list.
+    mutating func index(of wanted: Key, group: Key?, depth: Int) -> Int? {
+        var found = table[wanted]
+        if found == nil, let group { found = table[group] }
+        if found == nil, depth > 0, depth <= around.count { found = around[depth - 1] }
+        while around.count <= depth { around.append(nil) }
+        around[depth] = found
+        return found
+    }
+}
+
+/// What a tile takes from the folders it is in: marking a folder paints its whole
+/// region. Climbs once per folder instead of once per tile, for one pass over a
+/// draw list.
+struct InheritedMark<Mark> {
+    /// The mark set on this very folder, if any.
+    private let own: (FSNode) -> Mark?
+    private var known: [ObjectIdentifier: Mark?] = [:]
+    /// Siblings come one after the other.
+    private var lastParent: ObjectIdentifier?
+    private var lastMark: Mark?
+
+    init(own: @escaping (FSNode) -> Mark?) { self.own = own }
+
+    mutating func mark(for node: FSNode) -> Mark? {
+        if let mark = own(node) { return mark }
+        guard let parent = node.parent else { return nil }
+        let id = ObjectIdentifier(parent)
+        if id != lastParent {
+            lastMark = inherited(parent)
+            lastParent = id
+        }
+        return lastMark
+    }
+
+    private mutating func inherited(_ node: FSNode) -> Mark? {
+        let id = ObjectIdentifier(node)
+        if let mark = known[id] { return mark }
+        var mark = own(node)
+        if mark == nil, let parent = node.parent { mark = inherited(parent) }
+        known[id] = .some(mark)
+        return mark
+    }
 }
 
 @MainActor
@@ -68,30 +192,64 @@ final class TreemapWorld {
         let file: FileTileInfo?
         /// Painted under its own children, which hide all of it but the gaps.
         var isUnderlay = false
+        /// Set on the tile that stands for the files of `node` its listing leaves
+        /// out: what they weigh together. It is a files block, with this size.
+        var unlistedBytes: Int64 = 0
     }
 
     /// Identity of a tile across builds — what the morph pairs on.
     struct TileKey: Hashable {
         let id: ObjectIdentifier
         let isFileBlock: Bool
+        let isUnlisted: Bool
         let fileName: String?
 
         init(_ tile: Tile) {
             id = ObjectIdentifier(tile.node)
             isFileBlock = tile.isFileBlock
+            isUnlisted = tile.unlistedBytes > 0
             fileName = tile.file?.name
         }
 
-        init(id: ObjectIdentifier, isFileBlock: Bool, fileName: String?) {
-            self.id = id
-            self.isFileBlock = isFileBlock
-            self.fileName = fileName
+        /// The block a file of `tile`'s folder is in, for a file; else nothing.
+        init?(blockOf tile: Tile) {
+            guard tile.file != nil || tile.unlistedBytes > 0 else { return nil }
+            id = ObjectIdentifier(tile.node)
+            isFileBlock = true
+            isUnlisted = false
+            fileName = nil
+        }
+    }
+
+    /// Where the tiles of a new build come from, for a morph. `shown` has, for each,
+    /// where the screen has it now, `nil` when it is not there yet. A new tile then
+    /// moves with the folder it is in, as if it had always been there: left where it
+    /// ends, it would slide over its neighbours while the camera follows the folder.
+    static func origins(of tiles: [Tile], shown: [CGRect?]) -> [CGRect] {
+        /// The last underlay met at each depth, and where it comes from.
+        var around: [(tile: Tile, origin: CGRect)] = []
+        return tiles.indices.map { i in
+            let tile = tiles[i]
+            if around.count > tile.depth + 1 { around.removeSubrange((tile.depth + 1)...) }
+            // The files of a block are at the depth of the block.
+            if let last = around.last, last.tile.depth == tile.depth,
+               !(last.tile.isFileBlock && last.tile.node === tile.node) { around.removeLast() }
+            var origin = tile.rect
+            if let known = shown[i] {
+                origin = known
+            } else if let (outer, from) = around.last, outer.rect.width > 0, outer.rect.height > 0 {
+                let sx = from.width / outer.rect.width, sy = from.height / outer.rect.height
+                origin = CGRect(x: from.minX + (tile.rect.minX - outer.rect.minX) * sx,
+                                y: from.minY + (tile.rect.minY - outer.rect.minY) * sy,
+                                width: tile.rect.width * sx, height: tile.rect.height * sy)
+            }
+            if tile.isUnderlay { around.append((tile, origin)) }
+            return origin
         }
     }
 
     struct BuildResult {
         var tiles: [Tile] = []
-        var regions: [ObjectIdentifier: CGRect] = [:]
         /// A file listing was requested but hasn't landed yet — the caller
         /// schedules one follow-up rebuild to pick it up.
         var pendingFiles = false
@@ -103,7 +261,9 @@ final class TreemapWorld {
         var expandSide: CGFloat = 14
         var collapseSide: CGFloat = 8
         var filesSide: CGFloat = 400
-        var cullSide: CGFloat = 0.5
+        /// Below this a tile is not worth its cost: its folder's own colour shows
+        /// through instead. Half the tiles of a large disk are under a point.
+        var cullSide: CGFloat = 1
         /// Safety rail against pathological trees; LOD, not this, is the driver.
         var maxDepth: Int = 64
     }
@@ -175,8 +335,11 @@ final class TreemapWorld {
     private struct FileLayout {
         /// Data version the listing was read at: any change on disk moves it, a
         /// file count alone misses a file that grew, was renamed or replaced.
-        let version: UInt64
-        let files: [FileTileInfo]
+        var version: UInt64
+        let listing: [FileTileInfo]
+        let unlisted: Int64
+        /// Largest first; `nil` is where the files left out of the listing go.
+        let slots: [FileTileInfo?]
         let unitRects: [CGRect]
     }
     private var fileLayouts: [ObjectIdentifier: FileLayout] = [:]
@@ -201,8 +364,9 @@ final class TreemapWorld {
         self.version = version
     }
 
-    /// Re-decide the whole world at a new aspect (end of a window resize beyond
-    /// the hysteresis band). The only global re-roll allowed — and it's animated.
+    /// Re-decide the whole world at a new aspect (once a pane has taken another
+    /// shape, beyond the hysteresis band). The only global re-roll allowed — and
+    /// it's animated.
     func rebake(aspect: CGFloat) {
         worldSize = Self.size(forAspect: aspect)
         entries.removeAll(keepingCapacity: true)
@@ -219,14 +383,13 @@ final class TreemapWorld {
                visible: CGRect,
                scale: (sx: CGFloat, sy: CGFloat),
                lod: LOD = LOD(),
-               needsRegions: Bool,
                files: (FSNode) -> [FileTileInfo]?) -> BuildResult {
         var result = BuildResult()
         result.tiles.reserveCapacity(4096)
         let inflated = visible.insetBy(dx: -visible.width * Self.buildMargin,
                                        dy: -visible.height * Self.buildMargin)
         walk(node: root, rect: worldBounds, depth: 0, inflated: inflated, scale: scale,
-             lod: lod, needsRegions: needsRegions, files: files, into: &result)
+             lod: lod, files: files, into: &result)
         dropUnvisited()
         return result
     }
@@ -249,13 +412,11 @@ final class TreemapWorld {
                       inflated: CGRect,
                       scale: (sx: CGFloat, sy: CGFloat),
                       lod: LOD,
-                      needsRegions: Bool,
                       files: (FSNode) -> [FileTileInfo]?,
                       into result: inout BuildResult) {
         guard rect.intersects(inflated) else { return }
         let projMin = min(rect.width * scale.sx, rect.height * scale.sy)
         guard projMin >= lod.cullSide else { return }
-        if needsRegions { result.regions[ObjectIdentifier(node)] = rect }
 
         // Hysteresis: expand above expandSide, collapse below collapseSide,
         // keep the previous state in between.
@@ -306,7 +467,7 @@ final class TreemapWorld {
                               files: files, into: &result)
             } else {
                 walk(node: item.node, rect: r, depth: depth + 1, inflated: inflated, scale: scale,
-                     lod: lod, needsRegions: needsRegions, files: files, into: &result)
+                     lod: lod, files: files, into: &result)
             }
         }
     }
@@ -326,14 +487,16 @@ final class TreemapWorld {
             // Underlay (see `walk`): culled tiny files show the block, not a hole.
             result.tiles.append(Tile(rect: rect, node: node, depth: depth, isFileBlock: true, file: nil,
                                      isUnderlay: true))
-            for i in layout.files.indices {
+            for i in layout.slots.indices {
                 let u = layout.unitRects[i]
                 let r = CGRect(x: rect.minX + u.minX * rect.width,
                                y: rect.minY + u.minY * rect.height,
                                width: u.width * rect.width,
                                height: u.height * rect.height)
                 guard min(r.width * scale.sx, r.height * scale.sy) >= lod.cullSide else { continue }
-                result.tiles.append(Tile(rect: r, node: node, depth: depth, isFileBlock: false, file: layout.files[i]))
+                let file = layout.slots[i]
+                result.tiles.append(Tile(rect: r, node: node, depth: depth, isFileBlock: file == nil, file: file,
+                                         unlistedBytes: file == nil ? layout.unlisted : 0))
             }
             return
         }
@@ -353,11 +516,21 @@ final class TreemapWorld {
             pending = true                 // in flight — caller re-builds when it lands
             return nil
         }
+        let unlisted = TreemapLayout.unlistedBytes(of: node, listing: listing)
+        if var kept = fileLayouts[id], kept.unlisted == unlisted, kept.listing == listing {
+            kept.version = version         // something else moved
+            fileLayouts[id] = kept
+            return kept
+        }
         let sorted = listing.filter { $0.size > 0 }.sorted { $0.size > $1.size }
         guard !sorted.isEmpty else { return nil }
-        let weights = sorted.map { Double($0.size) }
+        var slots: [FileTileInfo?] = sorted
+        if unlisted > 0 {
+            slots.insert(nil, at: sorted.firstIndex { $0.size < unlisted } ?? sorted.count)
+        }
+        let weights = slots.map { Double($0?.size ?? unlisted) }
         let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
-        let layout = FileLayout(version: version, files: sorted,
+        let layout = FileLayout(version: version, listing: listing, unlisted: unlisted, slots: slots,
                                 unitRects: TreemapLayout.squarifySorted(weights, into: unit))
         fileLayouts[id] = layout
         fileLayoutOrder.removeAll { $0 == id }
@@ -376,7 +549,7 @@ final class TreemapWorld {
             if entry.stamp != version { revalidate(entry, node: node, rect: rect) }
             return entry
         }
-        let built = TreemapLayout.buildItems(node: node, depth: 1, files: nil)
+        let built = TreemapLayout.buildItems(node: node)
         let entry = Entry(items: built.items, weights: built.weights, stamp: version)
         decide(entry, rect: rect)
         entries[id] = entry
@@ -390,7 +563,7 @@ final class TreemapWorld {
     /// geometry only (bit-stable structure, exact areas). Otherwise re-decide
     /// this node alone — a local move, animated by the caller's morph.
     private func revalidate(_ entry: Entry, node: FSNode, rect: CGRect) {
-        let built = TreemapLayout.buildItems(node: node, depth: 1, files: nil)
+        let built = TreemapLayout.buildItems(node: node)
         defer { entry.stamp = version }
         let sameSet = built.items.count == entry.items.count && zip(built.items, entry.items).allSatisfy {
             $0.node === $1.node && $0.isFileBlock == $1.isFileBlock
@@ -472,7 +645,7 @@ final class TreemapWorld {
         var rect = worldBounds
         for child in chain.reversed() {
             let entry = validatedEntry(for: child.parent ?? root, rect: rect)
-            guard let i = entry.items.firstIndex(where: { $0.node === child && !$0.isFileBlock && $0.file == nil })
+            guard let i = entry.items.firstIndex(where: { $0.node === child && !$0.isFileBlock })
             else { return nil }
             let u = entry.unitRects[i]
             rect = CGRect(x: rect.minX + u.minX * rect.width,
@@ -483,33 +656,86 @@ final class TreemapWorld {
         return rect
     }
 
-    /// The deepest directory whose world rect contains the visible rect — what the
-    /// breadcrumb/list follow while the camera moves (`zoomRoot` as a derived value).
-    func focusNode(root: FSNode, visible: CGRect) -> FSNode {
-        var node = root
-        var rect = worldBounds
-        var depth = 0
-        while depth < 64 {
-            let entry = validatedEntry(for: node, rect: rect)
-            var descended = false
-            for i in entry.items.indices {
-                let item = entry.items[i]
-                guard !item.isFileBlock, item.file == nil, item.node.isDirectory else { continue }
-                let u = entry.unitRects[i]
-                let r = CGRect(x: rect.minX + u.minX * rect.width,
-                               y: rect.minY + u.minY * rect.height,
-                               width: u.width * rect.width,
-                               height: u.height * rect.height)
-                if r.contains(visible) {
-                    node = item.node
-                    rect = r
-                    depth += 1
-                    descended = true
-                    break
-                }
-            }
-            if !descended { break }
+    /// The viewport that shows `rect` whole, at the world's aspect (so a navigation
+    /// never changes the on-screen stretch) and with a little room around it.
+    func framing(of rect: CGRect) -> CGRect {
+        guard rect.width > 0, rect.height > 0 else { return worldBounds }
+        var w = rect.width, h = rect.height
+        if w / h > aspect { h = w / aspect } else { w = h * aspect }
+        w *= 1.02; h *= 1.02
+        return clamped(CGRect(x: rect.midX - w / 2, y: rect.midY - h / 2, width: w, height: h))
+    }
+
+    /// Keep a viewport inside the world (when smaller) and snap to the whole world
+    /// (when it would exceed it). Also bounds the zoom-in so Double math stays sane.
+    func clamped(_ viewport: CGRect) -> CGRect {
+        var r = viewport
+        let wb = worldBounds
+        let minW = wb.width / 1_000_000
+        if r.width < minW {
+            let f = minW / r.width
+            r = CGRect(x: r.midX - r.width * f / 2, y: r.midY - r.height * f / 2,
+                       width: r.width * f, height: r.height * f)
         }
-        return node
+        if r.width >= wb.width || r.height >= wb.height { return wb }
+        if r.minX < wb.minX { r.origin.x = wb.minX }
+        if r.minY < wb.minY { r.origin.y = wb.minY }
+        if r.maxX > wb.maxX { r.origin.x = wb.maxX - r.width }
+        if r.maxY > wb.maxY { r.origin.y = wb.maxY - r.height }
+        return r
+    }
+
+    /// The folder a viewport is about, which the breadcrumb and the list follow
+    /// while the camera moves (`zoomRoot` as a derived value): the deepest one that
+    /// fills the view, give or take, about as well as any view this size could be
+    /// filled by it.
+    ///
+    /// Asking for the folder that *contains* the view would not do: a folder rarely
+    /// has the shape of the pane, so the view of one always shows some of its
+    /// neighbours, and the answer would be an ancestor several levels up.
+    ///
+    /// It stays `current` as long as the view is still about that one: at the edge of
+    /// the world, or for a folder as tall as its parent, the view alone cannot tell.
+    func focusNode(root: FSNode, visible: CGRect, current: FSNode? = nil) -> FSNode {
+        guard visible.width * 1.001 < worldBounds.width else { return root }
+        let middle = CGPoint(x: visible.midX, y: visible.midY)
+        var (focus, rect) = (root, worldBounds)
+        if let current, let r = worldRect(of: current, root: root),
+           framing(of: r).width * 1.001 >= visible.width, fills(visible, r) {
+            (focus, rect) = (current, r)
+        }
+        var node = focus
+        var outerWidth = framing(of: rect).width
+        for _ in 0..<LOD().maxDepth {
+            guard let (child, r) = folder(at: middle, in: node, rect: rect) else { break }
+            let ownWidth = framing(of: r).width
+            guard ownWidth * 1.001 >= visible.width else { break }
+            // Seen through the very same viewport as its parent, it is the parent.
+            if visible.width * 1.001 < outerWidth, fills(visible, r) { focus = child }
+            (node, rect, outerWidth) = (child, r, ownWidth)
+        }
+        return focus
+    }
+
+    /// Whether `rect` takes up about as much of a viewport as it ever could.
+    private func fills(_ visible: CGRect, _ rect: CGRect) -> Bool {
+        let shown = rect.intersection(visible)
+        guard !shown.isNull else { return false }
+        let share = (shown.width / visible.width) * (shown.height / visible.height)
+        return share >= 0.6 * min(1, rect.width / visible.width) * min(1, rect.height / visible.height)
+    }
+
+    /// The sub-folder of `node` laid out under a world point, and where it is.
+    private func folder(at point: CGPoint, in node: FSNode, rect: CGRect) -> (node: FSNode, rect: CGRect)? {
+        let entry = validatedEntry(for: node, rect: rect)
+        for i in entry.items.indices where !entry.items[i].isFileBlock {
+            let u = entry.unitRects[i]
+            let r = CGRect(x: rect.minX + u.minX * rect.width,
+                           y: rect.minY + u.minY * rect.height,
+                           width: u.width * rect.width,
+                           height: u.height * rect.height)
+            if r.contains(point) { return (entry.items[i].node, r) }
+        }
+        return nil
     }
 }

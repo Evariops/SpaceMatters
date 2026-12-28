@@ -58,6 +58,160 @@ import Foundation
         #expect(c.selectedRowID == .dir(ObjectIdentifier(c.root!)))
     }
 
+    // A double-click dives as deep as the tile under the pointer: Back undoes it in
+    // one step, where Zoom Out would climb one folder at a time.
+    @Test func backUndoesADiveInOneStep() async throws {
+        let root = try Self.makeFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let c = ScanController()
+        c.scan(url: root)
+        await Self.waitForScan(c)
+
+        let a = try #require(Self.child(c.root!, "A"))
+        let b = try #require(Self.child(a, "B"))
+        let deepC = try #require(Self.child(b, "C"))
+        #expect(!c.canGoBack)
+        c.zoom(into: deepC)
+        let request = c.zoomRequestID
+        #expect(c.canGoBack)
+        c.goBack()
+        #expect(c.zoomRoot === c.root)
+        #expect(c.selection === c.root)
+        #expect(c.zoomRequestID != request)   // the map has to fly there
+        #expect(!c.canGoBack)
+
+        // Zooming out and the breadcrumb are moves like any other.
+        c.zoom(into: deepC)
+        c.zoomOut()
+        c.navigate(to: a)
+        c.goBack()
+        #expect(c.zoomRoot?.name == "B")
+        c.goBack()
+        #expect(c.zoomRoot === deepC)
+        // Going where one already is leaves no trace.
+        c.zoom(into: deepC)
+        c.goBack()
+        #expect(c.zoomRoot === c.root)
+    }
+
+    // The breadcrumb follows the camera through every folder of a pan. That is one
+    // move, not ten.
+    @Test func aWholePanIsOneStepBack() async throws {
+        let root = try Self.makeFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let c = ScanController()
+        c.scan(url: root)
+        await Self.waitForScan(c)
+
+        let a = try #require(Self.child(c.root!, "A"))
+        let b = try #require(Self.child(a, "B"))
+        let sibling = try #require(Self.child(c.root!, "sibling"))
+        c.zoom(into: sibling)
+        c.cameraDidFocus(c.root!)
+        c.cameraDidFocus(a)
+        c.cameraDidFocus(b)
+        c.goBack()
+        #expect(c.zoomRoot === sibling)
+        c.goBack()
+        #expect(c.zoomRoot === c.root)
+    }
+
+    // Back never leads into a folder that is gone, nor into another scan.
+    @Test func backSkipsWhatNoLongerExists() async throws {
+        let root = try Self.makeFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let c = ScanController()
+        c.scan(url: root)
+        await Self.waitForScan(c)
+
+        let a = try #require(Self.child(c.root!, "A"))
+        let sibling = try #require(Self.child(c.root!, "sibling"))
+        c.zoom(into: sibling)
+        c.zoom(into: a)
+        c.navigate(to: c.root!)
+        #expect(await c.remove(directory: a, permanently: true))
+        c.goBack()
+        #expect(c.zoomRoot === sibling)
+
+        c.zoom(into: c.root!)
+        #expect(c.canGoBack)
+        c.scan(url: root)
+        await Self.waitForScan(c)
+        #expect(!c.canGoBack)
+        c.goBack()
+        #expect(c.zoomRoot === c.root)
+    }
+
+    // A folder read again keeps its place in the history: its nodes are new, its
+    // path is not.
+    @Test func backSurvivesAReread() async throws {
+        let root = try Self.makeFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let c = ScanController()
+        c.scan(url: root)
+        await Self.waitForScan(c)
+
+        let a = try #require(Self.child(c.root!, "A"))
+        let b = try #require(Self.child(a, "B"))
+        c.zoom(into: b)
+        c.navigate(to: c.root!)
+        #expect(await c.invalidate(subtree: a))
+        c.goBack()
+        #expect(c.zoomRoot?.name == "B")
+        #expect(c.zoomRoot?.isDetached == false)
+    }
+
+    // With the camera inside the folder, "out" is first the whole of that folder —
+    // at the root too, where there is no parent to go to.
+    @Test func zoomOutFirstShowsTheWholeFolder() async throws {
+        let root = try Self.makeFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let c = ScanController()
+        c.scan(url: root)
+        await Self.waitForScan(c)
+
+        #expect(!c.canZoomOut)
+        c.mapCamera(isInsideFolder: true)
+        #expect(c.canZoomOut)
+        let request = c.zoomRequestID
+        c.zoomOut()
+        #expect(c.zoomRoot === c.root)
+        #expect(c.zoomRequestID != request)
+        #expect(!c.canZoomOut)
+
+        let a = try #require(Self.child(c.root!, "A"))
+        c.zoom(into: a)
+        c.mapCamera(isInsideFolder: true)
+        c.zoomOut()
+        #expect(c.zoomRoot === a)
+        c.zoomOut()
+        #expect(c.zoomRoot === c.root)
+    }
+
+    @Test func clickingAFileTileSelectsTheFile() async throws {
+        let root = try Self.makeFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let c = ScanController()
+        c.scan(url: root)
+        await Self.waitForScan(c)
+
+        let sibling = try #require(Self.child(c.root!, "sibling"))
+        await waitOnMain { !c.filesIn(sibling).isEmpty }
+        c.reveal(fileNamed: "s.bin", in: sibling)
+        #expect(c.selectedRowID == .file(ObjectIdentifier(sibling), "s.bin"))
+        #expect(c.selectedFileName == "s.bin")
+        #expect(c.selection === sibling)
+        #expect(c.isExpanded(sibling))
+        // A file that has just gone: its folder is the next best thing.
+        c.reveal(fileNamed: "gone.bin", in: sibling)
+        #expect(c.selectedRowID == .dir(ObjectIdentifier(sibling)))
+        #expect(c.selectedFileName == nil)
+
+        c.clearSelection()
+        #expect(c.selection == nil && c.selectedRowIDs.isEmpty)
+        #expect(c.zoomRoot === c.root)
+    }
+
     @Test func deletingAncestorLiftsNavigationOutOfFreedSubtree() async throws {
         let root = try Self.makeFixture()
         defer { try? FileManager.default.removeItem(at: root) }

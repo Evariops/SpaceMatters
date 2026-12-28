@@ -27,6 +27,16 @@ struct ArcInstance {
     var arc: SIMD4<Float>
     /// Straight sRGB rgb; `w` folds the highlight/search dimming (0…1).
     var color: SIMD4<Float>
+
+    /// Whether nobody could tell this arc from `other` on screen: same tolerance
+    /// as `TileInstance.looksLike`, angles being measured along the outer rim.
+    func looksLike(_ other: ArcInstance, scale: CGFloat) -> Bool {
+        let ring = max(arc.w, other.arc.w)
+        let move = arc - other.arc
+        let paint = color - other.color
+        return max(abs(move.x) * ring, abs(move.y) * ring, abs(move.z), abs(move.w)) * Float(scale) < 0.25
+            && max(abs(paint.x), abs(paint.y), abs(paint.z), abs(paint.w)) < 1 / 255
+    }
 }
 
 /// Uniforms shared by both shader stages. Matches the MSL `Uniforms` (96 bytes).
@@ -56,11 +66,16 @@ final class SunburstMetalRenderer {
     private var boundPrev: MTLBuffer?
     private var instanceCount = 0
 
+    /// The one renderer of the process, and the way to have its shader ready before
+    /// a map is asked for: see `TreemapMetalRenderer.shared`.
+    static let shared = SunburstMetalRenderer()
+    static func prepare() { _ = shared }
+
     init?() {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else { return nil }
 
-        // SwiftPM (no Xcode Metal build step) → compile the shader source at launch.
+        // SwiftPM (no Xcode Metal build step) → compile the shader source here.
         guard let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
               let vfn = library.makeFunction(name: "sunburstVertex"),
               let ffn = library.makeFunction(name: "sunburstFragment") else { return nil }
@@ -104,8 +119,8 @@ final class SunburstMetalRenderer {
     private func copy(_ data: [ArcInstance], into store: inout MTLBuffer?) -> MTLBuffer? {
         let needed = data.count * MemoryLayout<ArcInstance>.stride
         if store == nil || store!.length < needed {
-            // Grow with headroom so a slowly-growing arc count doesn't reallocate every frame.
-            store = device.makeBuffer(length: max(needed, 4096), options: .storageModeShared)
+            // Grow with headroom: during a scan the count grows a little every time.
+            store = device.makeBuffer(length: max(needed + needed / 4, 4096), options: .storageModeShared)
         }
         guard let buffer = store else { return nil }
         data.withUnsafeBytes { raw in
@@ -177,7 +192,7 @@ final class SunburstMetalRenderer {
         return true
     }
 
-    // MARK: - Shader (MSL, compiled at launch)
+    // MARK: - Shader (MSL, compiled by `init`)
 
     private static let shaderSource = """
     #include <metal_stdlib>

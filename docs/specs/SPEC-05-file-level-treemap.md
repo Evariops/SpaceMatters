@@ -6,11 +6,13 @@
 
 ## 0. Implementation result
 
-- **Axis B2**: `TreemapLayout.compute(..., rootFiles:)` — only the direct files of the **zoomRoot** (depth 0) are materialized as individual tiles; the sub-folders stay aggregated (recursion with `files: nil`). The overview stays strictly per folder.
+> **Since SPEC-10**, files are no longer tied to the zoom root: `TreemapWorld` draws one by one the files of **any** folder whose own block is large enough on screen (§3.3 there), and the sunburst does the same. `TreemapLayout.compute` is gone.
+
+- **Axis B2**: only the direct files of the **zoomRoot** (depth 0) are materialized as individual tiles; the sub-folders stay aggregated. The overview stays strictly per folder.
 - **`TreemapTile.file: FileTileInfo?`** (name, size at the current metric, extension) carries the file-tile; color by **file extension** (`treemapTypeColor`, consistent with the legend), label = file name, dedicated hover/menu/double-click (Open/Reveal/Copy). **Live-verified**: `demo05` shows video.mp4/archive.zip/photo.png/document.pdf/notes.txt as distinct colored tiles, `subfolder` aggregated.
-- **Residual**: if the file list is capped (`maxFilesPerFolder`), the remainder stays an aggregated "other files" block (exact proportions).
+- **Residual**: the file list is capped (`maxFilesPerFolder`); what it leaves out stays one aggregated block, "Other files in …", in both maps. Its size is the folder's own-files total minus the listed sum, so every listed file keeps its exact proportion. It can't be opened or deleted: it is not one thing.
 - **Memory**: the files come from the existing **bounded** `fileCache` (≤ 2000/folder, per visited directory), filled on zoom-in via `filesIn(zoomRoot)`. Not materialized **during** the scan (avoids re-enumeration at 10 Hz) — refinement once the scan has stabilized.
-- **Test**: `zoomRootRefinesIntoFileTiles` (zoomRoot → N file-tiles + aggregated sub-folder; overview → 1 aggregated block, 0 file-tile).
+- **Test**: `filesRefineInTheirFolderOnly` (a folder large on screen → N file-tiles, its sub-folder still aggregated; overview → 1 aggregated block, 0 file-tile), and `unlistedFilesKeepTheirShare` for the residual of each map.
 
 ## 1. Objective
 

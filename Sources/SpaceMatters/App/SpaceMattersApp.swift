@@ -157,6 +157,13 @@ struct SpaceMattersApp: App {
                 Divider()
             }
             InterfaceScaleCommands()
+            // Never greyed out either: both check whether there is anywhere to go.
+            CommandMenu("Go") {
+                Button("Back") { if app.route == .filesystem { app.filesystem.goBack() } }
+                    .keyboardShortcut("[", modifiers: .command)
+                Button("Zoom Out") { if app.route == .filesystem { app.filesystem.zoomOut() } }
+                    .keyboardShortcut(.upArrow, modifiers: .command)
+            }
         }
     }
 }
@@ -179,6 +186,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // one, so anybody who has set `NSInitialToolTipDelay` themselves — or
         // globally — still overrides this.
         UserDefaults.standard.register(defaults: ["NSInitialToolTipDelay": 300])
+
+        // The first map would otherwise wait for its shader to compile, at the very
+        // moment a scan starts filling it.
+        Task.detached(priority: .utility) {
+            TreemapMetalRenderer.prepare()
+            SunburstMetalRenderer.prepare()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

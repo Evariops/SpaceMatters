@@ -2,10 +2,11 @@ import SwiftUI
 import AppKit
 
 // Chrome shared by the two GPU map views — treemap (SPEC-10) and sunburst
-// (SPEC-13): hover pill, Metal-unavailable state, context-menu building and
-// the spoken summary. Both views observe the *same* `ScanController` and walk
-// the same `FSNode` tree — the two modes are two projections of one scan, so
-// switching between them never re-scans and keeps zoom/selection/search.
+// (SPEC-13): hover pill, Metal-unavailable state, context menu and the spoken
+// summary. The view they are both built on is in `MapSurface`. Both observe the
+// *same* `ScanController` and walk the same `FSNode` tree — the two modes are two
+// projections of one scan, so switching between them never re-scans and keeps
+// zoom/selection/search.
 
 /// The map pane's projection. Both modes render the same scan through the same
 /// controller — switching is instant, no re-scan, navigation state carries over.
@@ -26,6 +27,8 @@ struct HoverInfo: Equatable {
     /// reason travels with the colour: a tint alone is not an argument for
     /// deleting something.
     var verdict: VerdictNote?
+    /// On its way out: said in words, the tile being only darker.
+    var isBeingRemoved = false
 }
 
 /// Isolates the hover state so a mouse move only re-evaluates the pill
@@ -41,34 +44,35 @@ struct HoverPill: View {
     let model: HoverModel
     var body: some View {
         if let hover = model.info {
-            HoverLabel(title: hover.title, isDirectory: hover.isDirectory,
-                       sizeText: hover.sizeText, typeName: hover.typeName, verdict: hover.verdict)
+            HoverLabel(hover: hover)
                 .padding(8).allowsHitTesting(false)
         }
     }
 }
 
 private struct HoverLabel: View {
-    let title: String
-    let isDirectory: Bool
-    let sizeText: String
-    var typeName: String?
-    var verdict: VerdictNote?
+    let hover: HoverInfo
     @Environment(\.theme) private var theme
+
+    /// "4.2 GB · .mov · being removed…"
+    private var details: String {
+        [hover.sizeText, hover.typeName, hover.isBeingRemoved ? "being removed…" : nil]
+            .compactMap(\.self).joined(separator: " · ")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
-                Image(systemName: isDirectory ? "folder.fill" : "doc.fill")
+                Image(systemName: hover.isDirectory ? "folder.fill" : "doc.fill")
                     .foregroundStyle(theme.accent)
-                Text(title)
+                Text(hover.title)
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.head)
-                Text(typeName.map { "\(sizeText) · \($0)" } ?? sizeText)
+                Text(details)
                     .foregroundStyle(theme.textSecondary)
             }
-            if let verdict {
+            if let verdict = hover.verdict {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Image(systemName: verdict.verdict.symbol)
                         .font(theme.font(9))
@@ -160,48 +164,76 @@ func mapAccessibilitySummary(_ controller: ScanController) -> String {
     return kids.isEmpty ? head : head + " Largest: " + kids.joined(separator: ", ")
 }
 
-/// Context-menu building shared by both maps — same items, same wording,
-/// whatever the projection.
+/// The context menu of both maps — same items, same wording, whatever the
+/// projection.
 @MainActor
 enum MapContextMenu {
-    /// Items for a file tile/arc (`node` is the owning directory).
-    static func addFileItems(_ menu: NSMenu, fileName: String, node: FSNode, controller: ScanController) {
+    static func fill(_ menu: NSMenu, for target: MapTarget, controller: ScanController, isBeingRemoved: Bool,
+                     window: NSWindow?, reportError: @escaping (String) -> Void) {
+        let node = target.node
         guard let base = controller.path(for: node) else { return }
-        let path = (base == "/" ? "/" : base + "/") + fileName
-        menu.addItem(ClosureMenuItem(title: "Open", symbol: "arrow.up.forward.app") { controller.openItem(path) })
+        let path = target.file.map { (base == "/" ? "/" : base + "/") + $0.name } ?? base
+        if target.file != nil {
+            menu.addItem(ClosureMenuItem(title: "Open", symbol: "arrow.up.forward.app") { controller.openItem(path) })
+        } else {
+            if node.isDirectory {
+                menu.addItem(ClosureMenuItem(title: "Zoom In", symbol: "plus.magnifyingglass") {
+                    controller.zoom(into: node)
+                })
+            }
+            if controller.canZoomOut {
+                menu.addItem(ClosureMenuItem(title: "Zoom Out", symbol: "minus.magnifyingglass") {
+                    controller.zoomOut()
+                })
+            }
+            menu.addItem(.separator())
+        }
+        guard controller.isHostScan else {
+            menu.addItem(ClosureMenuItem(title: "Copy Path (in VM)", symbol: "doc.on.doc") { controller.copyPath(path) })
+            return
+        }
         menu.addItem(ClosureMenuItem(title: "Reveal in Finder", symbol: "folder") { controller.revealInFinder(path) })
         menu.addItem(ClosureMenuItem(title: "Copy Path", symbol: "doc.on.doc") { controller.copyPath(path) })
+        menu.addItem(.separator())
+        // Resolved now, not on click: the item says what it will delete, and
+        // the tree may have been refreshed under the open menu.
+        let victim = isBeingRemoved ? nil : deletionTarget(for: target, controller: controller)
+        let title = victim.map { "Move “\($0.name)” to Trash (\(Format.bytes($0.bytes)))" } ?? "Move to Trash"
+        let trash = ClosureMenuItem(title: title, symbol: "trash") {
+            guard let victim else { return }
+            guard !controller.isScanning else { return reportError(BulkDeletion.refusalDuringScan) }
+            confirm(victim, in: window) { TrashAction.run([victim], controller: controller, report: reportError) }
+        }
+        trash.isEnabled = victim != nil
+        menu.addItem(trash)
     }
 
-    /// Items for a directory tile/arc. `standsForFolder` is false where the shape
-    /// under the pointer is only a part of `node` (its loose files, the merged
-    /// tail of a ring, the hub of the wheel): deleting from there would take far
-    /// more than what was clicked, so it is not offered.
-    static func addDirectoryItems(_ menu: NSMenu, node: FSNode, controller: ScanController,
-                                  standsForFolder: Bool, reportError: @escaping (String) -> Void) {
-        if node.isDirectory {
-            menu.addItem(ClosureMenuItem(title: "Zoom In", symbol: "plus.magnifyingglass") { controller.zoom(into: node) })
-        }
-        if controller.canZoomOut {
-            menu.addItem(ClosureMenuItem(title: "Zoom Out", symbol: "minus.magnifyingglass") { controller.zoomOut() })
-        }
-        guard let path = controller.path(for: node) else { return }
-        menu.addItem(.separator())
-        if controller.isHostScan {
-            menu.addItem(ClosureMenuItem(title: "Reveal in Finder", symbol: "folder") { controller.revealInFinder(path) })
-            menu.addItem(ClosureMenuItem(title: "Copy Path", symbol: "doc.on.doc") { controller.copyPath(path) })
-            menu.addItem(.separator())
-            // Resolved now, not on click: the item says what it will delete, and
-            // the tree may have been refreshed under the open menu.
-            let target = standsForFolder ? controller.deletionTarget(directory: node) : nil
-            let title = target.map { "Move “\($0.name)” to Trash (\(Format.bytes($0.bytes)))" } ?? "Move to Trash"
-            let trash = ClosureMenuItem(title: title, symbol: "trash") {
-                if let target { TrashAction.run([target], controller: controller, report: reportError) }
-            }
-            trash.isEnabled = target != nil && !controller.isScanning
-            menu.addItem(trash)
-        } else {
-            menu.addItem(ClosureMenuItem(title: "Copy Path (in VM)", symbol: "doc.on.doc") { controller.copyPath(path) })
+    /// `nil` where the shape under the pointer is only a part of its folder (its
+    /// loose files, the merged tail of a ring, the hub of the wheel): deleting from
+    /// there would take far more than what was clicked, so it is not offered.
+    private static func deletionTarget(for target: MapTarget,
+                                       controller: ScanController) -> ScanController.DeletionTarget? {
+        guard target.part == .whole else { return nil }
+        guard let file = target.file else { return controller.deletionTarget(directory: target.node) }
+        return controller.filesIn(target.node).first { $0.name == file.name }
+            .flatMap { controller.deletionTarget(file: $0, parent: target.node) }
+    }
+
+    /// Ask first when it is big, by the same rule and in the same words as the list
+    /// (SPEC-16 §3).
+    private static func confirm(_ target: ScanController.DeletionTarget, in window: NSWindow?,
+                                then remove: @escaping () -> Void) {
+        guard BulkDeletion.needsConfirmation([target]) else { return remove() }
+        let alert = NSAlert()
+        alert.messageText = "Move to the Trash?"
+        alert.informativeText = "\(BulkDeletion.summary([target])) will be moved to the Trash. "
+            + "The space is freed once you empty it."
+        alert.addButton(withTitle: "Move to Trash")
+        alert.addButton(withTitle: "Cancel")
+        if let window {
+            alert.beginSheetModal(for: window) { if $0 == .alertFirstButtonReturn { remove() } }
+        } else if alert.runModal() == .alertFirstButtonReturn {
+            remove()
         }
     }
 }

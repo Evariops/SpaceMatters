@@ -3308,6 +3308,24 @@ final class ScanController {
 
     // MARK: Treemap zoom
 
+    /// A folder the map was on. The path outlives the node: reading a folder again
+    /// replaces everything below it.
+    private struct Place {
+        let epoch: UInt64
+        weak var node: FSNode?
+        let path: String?
+    }
+    /// Where Back leads, the latest last. A double-click lands on what is under the
+    /// pointer, often many levels down: one step has to undo it.
+    private var placesBehind: [Place] = []
+    private static let placesKept = 64
+    /// The focus is following the camera. A whole pan is one move: Back leads to
+    /// where it started, not through every folder it crossed.
+    @ObservationIgnored private var isRoaming = false
+    /// The map shows a part of `zoomRoot` only, its camera being closer than the
+    /// folder. Set by the map on screen.
+    private(set) var isMapInsideFolder = false
+
     /// Single point that keeps `selection` and the list's `selectedRowID` in
     /// lock-step — the list, breadcrumb and treemap always agree on the node.
     private func setSelection(_ node: FSNode?) {
@@ -3318,6 +3336,7 @@ final class ScanController {
 
     func zoom(into node: FSNode) {
         guard node.isDirectory else { return }
+        leave(for: node)
         zoomRoot = node
         setSelection(node)
         zoomRequestID &+= 1
@@ -3328,7 +3347,15 @@ final class ScanController {
     /// and without hijacking the selection.
     func cameraDidFocus(_ node: FSNode) {
         guard node !== zoomRoot else { return }
+        if !isRoaming { leave(for: node) }
+        isRoaming = true
         zoomRoot = node
+    }
+
+    /// The map says whether its camera is closer than the folder it is on. Not from
+    /// inside a view update: this is read by views.
+    func mapCamera(isInsideFolder: Bool) {
+        if isMapInsideFolder != isInsideFolder { isMapInsideFolder = isInsideFolder }
     }
 
     /// Breadcrumb path: scan root → current zoom root.
@@ -3343,6 +3370,7 @@ final class ScanController {
     /// Navigate to a breadcrumb node: zoom the treemap there, select it, and
     /// reveal it in the outline — one click, both panes updated.
     func navigate(to node: FSNode) {
+        leave(for: node)
         zoomRoot = node
         reveal(node) // sets selection, selectedRowID, revealTarget, expands ancestors
         zoomRequestID &+= 1
@@ -3351,22 +3379,82 @@ final class ScanController {
     /// One step out: first the whole of the current folder when the camera is
     /// inside it, then its parent.
     func zoomOut() {
-        if let parent = zoomRoot?.parent {
-            zoomRoot = parent
-            setSelection(parent)
-            revealTarget = parent // scroll the list to the newly focused node
+        if isMapInsideFolder {
+            isMapInsideFolder = false
+            isRoaming = false
             zoomRequestID &+= 1
+        } else if let parent = zoomRoot?.parent {
+            leave(for: parent)
+            show(parent)
         }
     }
 
     func resetZoom() {
+        if let root { leave(for: root) }
         zoomRoot = root
         setSelection(root)
         zoomRequestID &+= 1
     }
 
     /// Whether zooming out is possible (drives the breadcrumb button + ⌘↑).
-    var canZoomOut: Bool { zoomRoot?.parent != nil }
+    var canZoomOut: Bool { isMapInsideFolder || zoomRoot?.parent != nil }
+
+    /// Back to the previous place, however many levels away.
+    func goBack() {
+        while let place = placesBehind.popLast() {
+            guard let node = folder(at: place), node !== zoomRoot else { continue }
+            isRoaming = false
+            show(node)
+            return
+        }
+    }
+
+    var canGoBack: Bool {
+        placesBehind.reversed().contains { place in
+            guard let node = folder(at: place) else { return false }
+            return node !== zoomRoot
+        }
+    }
+
+    private func show(_ node: FSNode) {
+        zoomRoot = node
+        setSelection(node)
+        revealTarget = node // scroll the list to the newly focused node
+        zoomRequestID &+= 1
+    }
+
+    /// Note where the map is, before it goes to `node`.
+    private func leave(for node: FSNode) {
+        isRoaming = false
+        guard let here = zoomRoot, here !== node else { return }
+        placesBehind.append(Place(epoch: treeEpoch, node: here, path: path(for: here)))
+        if placesBehind.count > Self.placesKept { placesBehind.removeFirst() }
+    }
+
+    /// `nil` when the place is gone: deleted, or part of another scan.
+    private func folder(at place: Place) -> FSNode? {
+        guard place.epoch == treeEpoch else { return nil }
+        if let node = place.node, self.path(for: node) != nil { return node }
+        return place.path.flatMap { node(atTreePath: $0) }
+    }
+
+    /// Nothing selected: the maps lift the veil they put over everything else.
+    func clearSelection() { setSelection(nil) }
+
+    /// The file that is selected, when the selection is a file of `selection`.
+    var selectedFileName: String? {
+        guard case .file(_, let name)? = selectedRowID else { return nil }
+        return name
+    }
+
+    /// Select a file coming from a map, and unfold its folder in the outline.
+    func reveal(fileNamed name: String, in folder: FSNode) {
+        guard let file = filesIn(folder).first(where: { $0.name == name }) else { return reveal(folder) }
+        expandAncestors(of: folder)
+        expanded.insert(folder)
+        selectFile(file, parent: folder)
+        revealTarget = folder
+    }
 
     // MARK: Timer / refresh
 
