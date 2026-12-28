@@ -216,12 +216,12 @@ import Foundation
         #expect(await c.invalidate(subtree: try child(c, "p")))
 
         #expect(q.parent == nil)
-        #expect(r.parent == nil)
         #expect(c.path(for: r) == nil)
         #expect(await c.remove(directory: r, permanently: true) == false)
         #expect(await c.remove(file: item("f.dat", 1 << 20), parent: r, permanently: true) == false)
         #expect(await c.restatDirectory(r) == false)
         #expect(await c.invalidate(subtree: r) == false)
+        #expect(await waitOnMain { r.parent == nil }, "each of them is told, a moment later")
         #expect(exists(root.path + "/p/q/r/f.dat"))
         await LiveRefreshTests.expectTruth(c, root)
     }

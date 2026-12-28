@@ -96,13 +96,17 @@ import Foundation
         #expect(TreeQuery.ageInDays(of: node) == nil)
     }
 
-    @Test func zeroingAggregatesClearsTheWatermark() {
+    @Test func adoptingARereadLowersTheWatermark() {
         // SPEC-02 invalidate: a stale watermark would survive a re-scan of a
-        // subtree that has since had its newest file deleted.
-        let node = FSNode(name: "n", parent: nil)
+        // subtree that has since had its newest file deleted — here and above.
+        let top = FSNode(name: "top", parent: nil)
+        let node = FSNode(name: "n", parent: top)
+        top.finishScan(children: [node], filesLogical: 0, filesPhysical: 0, fileCount: 0)
         node.raiseNewestMTime(1_700_000_000)
-        node.zeroAggregates()
+        top.raiseNewestMTime(1_700_000_000)
+        _ = node.adopt(FSNode(name: "n", parent: nil))
         #expect(node.newestWrite == nil)
+        #expect(top.newestWrite == nil)
     }
 
     @Test func raiseNeverLowers() {

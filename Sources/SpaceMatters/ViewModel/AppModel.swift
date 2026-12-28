@@ -74,9 +74,11 @@ final class AppModel {
     /// own shapes and no digest yet.
     var canCopyBriefing: Bool { route == .filesystem && filesystem.root != nil }
 
-    func copyBriefing() {
-        guard canCopyBriefing else { return }
-        filesystem.copyLLMBriefing()
+    /// Returns whether there was something to copy, once it is on the pasteboard.
+    @discardableResult
+    func copyBriefing() async -> Bool {
+        guard canCopyBriefing else { return false }
+        return await filesystem.copyLLMBriefing()
     }
 
     /// Scan an arbitrary host over SSH (streamed `find`, read-only) — SPEC-06.

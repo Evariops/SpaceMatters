@@ -236,8 +236,19 @@ struct DirectoryTable: NSViewRepresentable {
             controller.setListSelection(ids, primary: primaryIdx.map { rows[$0] })
         }
 
+        /// The rows that say what isn't listed aren't items.
+        func tableView(_ tableView: NSTableView,
+                       selectionIndexesForProposedSelection proposed: IndexSet) -> IndexSet {
+            proposed.filteredIndexSet { $0 < rows.count && !Self.isNote(rows[$0]) }
+        }
+
+        private static func isNote(_ row: ScanController.OutlineRow) -> Bool {
+            if case .note = row.kind { return true }
+            return false
+        }
+
         func tableView(_ tableView: NSTableView, typeSelectStringFor tableColumn: NSTableColumn?, row: Int) -> String? {
-            guard row >= 0 && row < rows.count else { return nil }
+            guard row >= 0 && row < rows.count, !Self.isNote(rows[row]) else { return nil }
             return Self.displayName(rows[row])
         }
 
@@ -252,6 +263,7 @@ struct DirectoryTable: NSViewRepresentable {
                 controller.zoom(into: node)
             case .file(let file, let parent):
                 if let path = controller.path(forFile: file, parent: parent) { controller.openItem(path) }
+            case .note: break
             }
         }
 
@@ -260,10 +272,14 @@ struct DirectoryTable: NSViewRepresentable {
         /// Gated while scanning (J4.4): deleting mid-scan would corrupt totals.
         func trashSelection() {
             guard controller.isHostScan else { return }
-            guard !controller.isScanning else { NSSound.beep(); return }
-            let selected = selectedRows()
+            // Those already on their way out were asked for by the previous press.
+            let selected = selectedRows().filter { !controller.isDeleting($0.id) }
             guard !selected.isEmpty else { return }
-            let targets = BulkDeletion.topLevel(selected.compactMap { controller.deletionTarget(for: $0) })
+            guard !controller.isScanning else { reportError(BulkDeletion.refusalDuringScan); return }
+            trash(BulkDeletion.topLevel(selected.compactMap { controller.deletionTarget(for: $0) }))
+        }
+
+        private func trash(_ targets: [ScanController.DeletionTarget]) {
             guard !targets.isEmpty else { NSSound.beep(); return }
             if BulkDeletion.needsConfirmation(targets) {
                 requestTrash(targets)
@@ -278,6 +294,7 @@ struct DirectoryTable: NSViewRepresentable {
             switch row.kind {
             case .directory(let node): path = controller.path(for: node)
             case .file(let file, let parent): path = controller.path(forFile: file, parent: parent)
+            case .note: path = nil
             }
             if let path { quickLook(URL(fileURLWithPath: path)) }
         }
@@ -342,8 +359,7 @@ struct DirectoryTable: NSViewRepresentable {
                 // Resolved now, not on click: rows can be rebuilt under the open menu.
                 let target = controller.deletionTarget(for: item)
                 let trash = action("Move to Trash", { [weak self] in
-                    guard let self, let target else { return }
-                    TrashAction.run([target], controller: controller, report: reportError)
+                    if let target { self?.trash([target]) }
                 })
                 trash.isEnabled = target != nil && !controller.isScanning
                 menu.addItem(trash)
@@ -376,7 +392,7 @@ struct DirectoryTable: NSViewRepresentable {
         }
 
         func primaryIndex() -> Int? {
-            if let id = controller.selectedRowID, let idx = rowIDs.firstIndex(of: id) { return idx }
+            if let id = controller.selectedRowID, let idx = rowIndexByID[id] { return idx }
             if let table, table.selectedRow >= 0, table.selectedRow < rows.count { return table.selectedRow }
             return nil
         }
@@ -392,6 +408,7 @@ struct DirectoryTable: NSViewRepresentable {
             switch row.kind {
             case .directory(let node): return controller.path(for: node)
             case .file(let file, let parent): return controller.path(forFile: file, parent: parent)
+            case .note: return nil
             }
         }
 
@@ -399,6 +416,7 @@ struct DirectoryTable: NSViewRepresentable {
             switch row.kind {
             case .directory(let node): return node.name
             case .file(let file, _): return file.name
+            case .note(let text, _): return text
             }
         }
     }
@@ -454,12 +472,21 @@ final class MacDirTableView: NSTableView {
         return bounds.contains(local) ? self : super.hitTest(point)
     }
 
+    // Sizes move by themselves, and rows are put in order after them. Not under
+    // the pointer of someone about to click, nor between two arrow keys.
+    override func scrollWheel(with event: NSEvent) {
+        coord?.controller.noteListUse()
+        super.scrollWheel(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
         guard let coord else { super.keyDown(with: event); return }
+        coord.controller.noteListUse()
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         switch Int(event.keyCode) {
         case 51, 117: // delete / forward-delete
-            if flags.contains(.command) { coord.trashSelection(); return }
+            // Held down, it would take one row after the other.
+            if flags.contains(.command) { if !event.isARepeat { coord.trashSelection() }; return }
         case 49: // space → Quick Look
             coord.quickLookSelection(); return
         case 36, 76: // return / enter → activate
@@ -474,6 +501,7 @@ final class MacDirTableView: NSTableView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        coord?.controller.noteListUse()
         let p = convert(event.locationInWindow, from: nil)
         let clicked = row(at: p)
         if clicked >= 0, let coord, coord.handleChevronClick(row: clicked, pointX: p.x) {
@@ -484,13 +512,14 @@ final class MacDirTableView: NSTableView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
+        coord?.controller.noteListUse()
         let p = convert(event.locationInWindow, from: nil)
         let clicked = row(at: p)
-        guard clicked >= 0, let coord else { return nil }
+        guard clicked >= 0, let coord, let menu = coord.contextMenu(forRow: clicked) else { return nil }
         if !selectedRowIndexes.contains(clicked) {
             selectRowIndexes(IndexSet(integer: clicked), byExtendingSelection: false)
         }
-        return coord.contextMenu(forRow: clicked)
+        return menu
     }
 
     // MARK: Hover tracking
@@ -505,6 +534,7 @@ final class MacDirTableView: NSTableView {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        coord?.controller.noteListUse()
         let p = convert(event.locationInWindow, from: nil)
         coord?.setHovered(row(at: p))
     }

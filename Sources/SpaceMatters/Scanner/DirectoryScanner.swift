@@ -40,6 +40,12 @@ final class DirectoryScanner: ScanBackend {
     /// along with `/` would otherwise be counted twice.
     private let seedPaths: Set<String>
 
+    /// Re-reading a folder that is in the tree: what is found is booked on
+    /// `shell`, a node outside of it, while the sub-folders get `node`, which they
+    /// will hang from, as their parent. Every climb ends at the shell, so nothing
+    /// in the tree moves until `FSNode.adopt`.
+    private let reread: (node: FSNode, shell: FSNode)?
+
     private let workerCount: Int
     private var threads: [Thread] = []
 
@@ -75,8 +81,22 @@ final class DirectoryScanner: ScanBackend {
 
     private static let bufferSize = 256 * 1024
 
-    init(root: FSNode, seeds: [Seed], skipPaths: Set<String> = [], exact: Bool = false, workerCount: Int? = nil) {
+    convenience init(root: FSNode, seeds: [Seed], skipPaths: Set<String> = [], exact: Bool = false,
+                     workerCount: Int? = nil) {
+        self.init(root: root, seeds: seeds, skipPaths: skipPaths, exact: exact, workerCount: workerCount, reread: nil)
+    }
+
+    /// Read `node`, at `path`, again. `root` is then the shell `node` has to adopt.
+    convenience init(rereading node: FSNode, at path: String, skipPaths: Set<String>, exact: Bool) {
+        let shell = FSNode(name: node.name, parent: nil)
+        self.init(root: shell, seeds: [Seed(path: path, node: shell)], skipPaths: skipPaths, exact: exact,
+                  workerCount: nil, reread: (node, shell))
+    }
+
+    private init(root: FSNode, seeds: [Seed], skipPaths: Set<String>, exact: Bool, workerCount: Int?,
+                 reread: (node: FSNode, shell: FSNode)?) {
         self.root = root
+        self.reread = reread
         self.seeds = seeds
         self.skipPaths = skipPaths
         self.exact = exact
@@ -87,8 +107,8 @@ final class DirectoryScanner: ScanBackend {
         self.workerCount = workerCount ?? max(2, min(cores, 12))
     }
 
-    convenience init(root: FSNode, rootPath: String, workerCount: Int? = nil) {
-        self.init(root: root, seeds: [Seed(path: rootPath, node: root)], workerCount: workerCount)
+    convenience init(root: FSNode, rootPath: String, exact: Bool = false, workerCount: Int? = nil) {
+        self.init(root: root, seeds: [Seed(path: rootPath, node: root)], exact: exact, workerCount: workerCount)
     }
 
     /// Paths that should not be descended into for a clean local-disk scan:
@@ -137,6 +157,12 @@ final class DirectoryScanner: ScanBackend {
     var isFinished: Bool {
         cond.lock(); defer { cond.unlock() }
         return finished || cancelled
+    }
+
+    /// Stopped before it had read everything.
+    var isCancelled: Bool {
+        cond.lock(); defer { cond.unlock() }
+        return cancelled && !finished
     }
 
     /// Block the calling (background) thread until the scan has finished or been
@@ -233,40 +259,11 @@ final class DirectoryScanner: ScanBackend {
     static func subtreeExtensions(
         path: String, hardlinkAware: Bool = false
     ) -> (table: [ExtKey: ExtStat], sawHardlinks: Bool) {
-        DatalessPolicy.withoutDownloading { walkExtensions(path: path, hardlinkAware: hardlinkAware) }
-    }
-
-    private static func walkExtensions(
-        path: String, hardlinkAware: Bool
-    ) -> (table: [ExtKey: ExtStat], sawHardlinks: Bool) {
-        var out: [ExtKey: ExtStat] = [:]
-        var sawHardlinks = false
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.bufferSize, alignment: 16)
-        defer { buffer.deallocate() }
-
-        var stack = [path]
-        while let dir = stack.popLast() {
-            let fd = open(dir, O_RDONLY | O_DIRECTORY)
-            guard fd >= 0 else { continue }
-            let prefix = dir == "/" ? "/" : dir + "/"
-            _ = enumerateDirectory(fd: fd, buffer: buffer, bufferSize: Self.bufferSize,
-                                   hardlinkAware: hardlinkAware) { entry in
-                if entry.isDirectory {
-                    if entry.isMountPoint { return } // stay on volume, like the scan
-                    let name = String(
-                        decoding: UnsafeRawBufferPointer(start: entry.name, count: entry.nameLength),
-                        as: UTF8.self
-                    )
-                    stack.append(prefix + name)
-                } else {
-                    let key = ExtKey(name: entry.name, length: entry.nameLength)
-                    out[key, default: ExtStat()].add(logical: entry.logicalSize, physical: entry.physicalSize)
-                    if entry.linkCount > 1 { sawHardlinks = true }
-                }
-            }
-            close(fd)
-        }
-        return (out, sawHardlinks)
+        // The scan itself, into a tree nobody keeps: same rules, same threads.
+        let scan = DirectoryScanner(root: FSNode(name: path, parent: nil), rootPath: path, exact: hardlinkAware)
+        scan.start()
+        scan.waitUntilFinished()
+        return (scan.snapshotRawExtensions(), scan.sawHardlinks)
     }
 
     // MARK: Worker
@@ -342,6 +339,8 @@ final class DirectoryScanner: ScanBackend {
         var newestMTime: Int64 = 0
         var localExt: [ExtKey: ExtStat] = [:]
 
+        let parent = item.node === reread?.shell ? reread?.node : item.node
+
         // Avoid a double slash when the parent is "/" so paths match skip entries.
         let pathPrefix = item.path == "/" ? "/" : item.path + "/"
 
@@ -357,7 +356,7 @@ final class DirectoryScanner: ScanBackend {
                 // (swap, Preboot, external disks, DMGs). One the user picked is
                 // a seed, scanned under its own node.
                 if entry.isMountPoint || seedPaths.contains(childPath) { return }
-                let child = FSNode(name: name, parent: item.node, isDirectory: true)
+                let child = FSNode(name: name, parent: parent, isDirectory: true)
                 childNodes.append(child)
                 childItems.append(WorkItem(path: childPath, node: child))
             } else {
@@ -426,6 +425,7 @@ final class DirectoryScanner: ScanBackend {
                 if compressedExcess != 0 { n.aggCompressedExcess.wrappingAdd(compressedExcess, ordering: .relaxed) }
                 if newestMTime != 0 { n.raiseNewestMTime(newestMTime) }
                 node = n.parent
+                if let reread, node === reread.node { node = reread.shell }
             }
         }
 

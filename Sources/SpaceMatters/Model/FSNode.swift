@@ -106,6 +106,12 @@ final class FSNode {
     /// holds it, but nothing may be done to the disk or to the totals through it.
     var isDetached: Bool { detached.load(ordering: .relaxed) }
 
+    /// Cut this node off: from here on nothing below it can be traced back to
+    /// the tree either. `detachSubtree` still has to follow, on any thread.
+    func detach() {
+        gTreeLock.lock(); detached.store(true, ordering: .relaxed); gTreeLock.unlock()
+    }
+
     /// Mark this node and everything below it as out of the tree. Must run
     /// while the subtree is still whole, before the reference that keeps it
     /// alive is dropped.
@@ -159,8 +165,10 @@ final class FSNode {
     }
 
     /// Append a child discovered during an incremental (streamed) scan.
-    func appendChild(_ child: FSNode) {
-        gTreeLock.lock(); _children.append(child); _scanned = true; gTreeLock.unlock()
+    func appendChild(_ child: FSNode) { appendChildren([child]) }
+
+    func appendChildren(_ children: [FSNode]) {
+        gTreeLock.lock(); _children.append(contentsOf: children); _scanned = true; gTreeLock.unlock()
     }
 
     /// Set the dominant file type (used by streamed scans, which compute it live).
@@ -168,9 +176,13 @@ final class FSNode {
         gTreeLock.lock(); _dominantExt = ext; gTreeLock.unlock()
     }
 
-    /// Detach a child (after it's been trashed/deleted on disk).
-    func removeChild(_ child: FSNode) {
-        gTreeLock.lock(); _children.removeAll { $0 === child }; gTreeLock.unlock()
+    /// Detach children (after they've been trashed/deleted on disk), in one go:
+    /// one by one, emptying a folder of thousands costs the square of that.
+    func removeChildren(_ gone: Set<ObjectIdentifier>) {
+        gTreeLock.lock()
+        // Whatever is dropped is held by the caller: nothing is freed under the lock.
+        _children.removeAll { gone.contains(ObjectIdentifier($0)) }
+        gTreeLock.unlock()
     }
 
     /// Adjust this directory's own-file totals (after a file was removed). Single
@@ -255,15 +267,32 @@ final class FSNode {
         }
     }
 
-    /// Zero this node's subtree aggregates ahead of an in-place re-scan (SPEC-02
-    /// `invalidate`): the re-scan re-propagates fresh direct-file totals into it.
-    func zeroAggregates() {
-        aggLogical.store(0, ordering: .relaxed)
-        aggPhysical.store(0, ordering: .relaxed)
-        fileCount.store(0, ordering: .relaxed)
-        aggSparseExcess.store(0, ordering: .relaxed)
-        aggCompressedExcess.store(0, ordering: .relaxed)
-        newestMTime.store(0, ordering: .relaxed)
+    /// Replace what is known of this folder by what a re-scan found, booked on
+    /// `shell` (see `DirectoryScanner.init(rereading:)`), and carry the difference
+    /// up the tree. One step: whoever draws the tree sees the old figures or the
+    /// new ones, never a folder that empties and fills up again.
+    ///
+    /// Returns the previous sub-folders: the caller detaches them.
+    func adopt(_ shell: FSNode) -> [FSNode] {
+        let change = shell.subtreeTotals - subtreeTotals
+        _directFilesLogical.store(shell.directFilesLogical, ordering: .relaxed)
+        _directFilesPhysical.store(shell.directFilesPhysical, ordering: .relaxed)
+        _directFileCount.store(shell.directFileCount, ordering: .relaxed)
+        _directSparseExcess.store(shell.directSparseExcess, ordering: .relaxed)
+        _directCompressedExcess.store(shell.directCompressedExcess, ordering: .relaxed)
+        _directNewestMTime.store(shell.directNewestMTime, ordering: .relaxed)
+        gTreeLock.lock()
+        let previous = _children
+        _children = shell._children
+        _dominantExt = shell._dominantExt
+        _unreadable = shell._unreadable
+        _scanned = true
+        gTreeLock.unlock()
+        propagate(change)
+        // The watermark comes down too, when what was newest is gone.
+        newestMTime.store(shell.newestMTime.load(ordering: .relaxed), ordering: .relaxed)
+        parent?.settleNewestMTime()
+        return previous
     }
 
     /// Called once by the owning worker after a directory's entries are read.
@@ -284,10 +313,13 @@ final class FSNode {
         _directCompressedExcess.store(compressedExcess, ordering: .relaxed)
         _directNewestMTime.store(newestMTime, ordering: .relaxed)
         gTreeLock.lock()
+        let replaced = _children
         _dominantExt = dominantExt
         _children = children
         _scanned = true
         gTreeLock.unlock()
+        // Freed here, not under the lock everyone reads the tree through.
+        withExtendedLifetime(replaced) {}
     }
 
     // MARK: Convenience
@@ -347,6 +379,7 @@ struct SizeDelta: Equatable {
     }
 
     static prefix func - (a: SizeDelta) -> SizeDelta { SizeDelta() - a }
+    static func + (a: SizeDelta, b: SizeDelta) -> SizeDelta { a - (-b) }
 
     /// No figure above the one `other` has: taking more out of a total than was
     /// ever put in is how a folder ends up with a negative size.

@@ -1,4 +1,5 @@
 import Foundation
+@testable import SpaceMatters
 
 /// Let the main run loop work for a moment: the scan timer and the FSEvents
 /// deliveries arrive through it, and nothing runs it for them in a test process.
@@ -32,4 +33,9 @@ import Foundation
         if rest > 0 { try? await Task.sleep(for: .seconds(rest)) } else { await Task.yield() }
     }
     return true
+}
+
+extension FSNode {
+    /// Take one folder out, as a deletion does with all of those that went.
+    func removeChild(_ child: FSNode) { removeChildren([ObjectIdentifier(child)]) }
 }

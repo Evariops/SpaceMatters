@@ -15,9 +15,10 @@ struct DirectoryListView: View {
     @State private var quickLookURL: URL?
 
     var body: some View {
-        // Reading these keeps the representable in sync: `version` at refresh rate,
-        // and the selection / reveal / structure inputs on demand.
+        // Reading these keeps the representable in sync: the versions at refresh
+        // rate, and the selection / reveal / structure inputs on demand.
         let _ = controller.version
+        let _ = controller.listVersion
         let _ = controller.selectedRowIDs
         let _ = controller.revealTarget
         let _ = controller.expanded
@@ -37,6 +38,9 @@ struct DirectoryListView: View {
             reportError: { deleteError = $0 },
             quickLook: { quickLookURL = $0 }
         )
+        .overlay {
+            if controller.searchFoundNothing { NothingFound(query: controller.searchQuery) }
+        }
         .background(theme.panelBackground)
         .quickLookPreview($quickLookURL)
         .alert("Delete permanently?", isPresented: deleteAlert, presenting: pendingDelete) { target in
@@ -52,7 +56,7 @@ struct DirectoryListView: View {
             }
             Button("Cancel", role: .cancel) { pendingTrash = nil }
         } message: { targets in
-            Text(verbatim: "\(BulkDeletion.summary(targets)) will be moved to the Trash.")
+            Text(verbatim: "\(BulkDeletion.summary(targets)) will be moved to the Trash. The space is freed once you empty it.")
         }
         .alert("Couldn't delete", isPresented: errorAlert, presenting: deleteError) { _ in
             Button("OK", role: .cancel) { deleteError = nil }
@@ -76,6 +80,27 @@ struct DirectoryListView: View {
     private func performDelete(_ target: ScanController.DeletionTarget) {
         pendingDelete = nil
         Task { deleteError = await controller.remove(target, permanently: true).problem }
+    }
+}
+
+/// In place of the list when no folder has the searched name: an empty list alone
+/// looks like one that is still loading.
+private struct NothingFound: View {
+    let query: String
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Text(verbatim: "No folder matches “\(query)”")
+                .font(theme.font(12, .medium))
+                .foregroundStyle(theme.textPrimary)
+            Text("The search looks at folder names, not at files.")
+                .font(theme.font(11))
+                .foregroundStyle(theme.textSecondary)
+        }
+        .multilineTextAlignment(.center)
+        .padding(20)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -110,10 +135,16 @@ struct OutlineRowView: View {
         return false
     }
 
+    private var isNote: Bool {
+        if case .note = row.kind { return true }
+        return false
+    }
+
     private var displayName: String {
         switch row.kind {
         case .directory(let node): return node.name
         case .file(let file, _): return file.name
+        case .note(let text, _): return text
         }
     }
 
@@ -121,6 +152,7 @@ struct OutlineRowView: View {
         switch row.kind {
         case .directory(let node): return node.sizeOnDisk
         case .file(let file, _): return file.physical
+        case .note(_, let bytes): return bytes ?? 0
         }
     }
 
@@ -130,6 +162,7 @@ struct OutlineRowView: View {
         switch row.kind {
         case .directory(let node): return node.divergence
         case .file(let file, _): return file.divergence
+        case .note: return nil
         }
     }
 
@@ -137,6 +170,7 @@ struct OutlineRowView: View {
         switch row.kind {
         case .directory(let node): return node.dominantExt.displayName
         case .file(let file, _): return Self.extDisplay(file.name)
+        case .note: return ""
         }
     }
 
@@ -145,6 +179,25 @@ struct OutlineRowView: View {
     }
 
     var body: some View {
+        if isNote { note } else { item }
+    }
+
+    /// What the list leaves out, set apart from what it holds: no icon, no bar.
+    private var note: some View {
+        HStack(spacing: 6) {
+            Text(displayName).italic().lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 8)
+            if case .note(_, .some) = row.kind { Text(Format.bytes(size)).monospacedDigit() }
+        }
+        .font(theme.font(11))
+        .foregroundStyle(theme.textSecondary)
+        .padding(.leading, Self.indent(depth: row.depth, theme: theme) + Self.chevronWidth(theme) + 6)
+        .padding(.trailing, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var item: some View {
         HStack(spacing: 6) {
             Group {
                 if row.isExpandable {

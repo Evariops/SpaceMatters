@@ -95,8 +95,7 @@ private struct AssistantPanel: View {
     private var briefingRow: some View {
         VStack(alignment: .leading, spacing: 5) {
             Button {
-                app.copyBriefing()
-                copied = true
+                Task { copied = await app.copyBriefing() }
             } label: {
                 Label(copied ? "Briefing copied" : "Copy briefing", systemImage: "doc.on.clipboard")
                     .font(theme.font(13))

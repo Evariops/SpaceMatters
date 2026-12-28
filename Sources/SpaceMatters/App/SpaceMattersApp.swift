@@ -138,7 +138,7 @@ struct SpaceMattersApp: App {
                 CheckForUpdatesCommand(updater: updater)
             }
             CommandGroup(after: .pasteboard) {
-                Button("Copy LLM Briefing") { app.copyBriefing() }
+                Button("Copy LLM Briefing") { Task { await app.copyBriefing() } }
                     .keyboardShortcut("c", modifiers: [.command, .shift])
                     .disabled(!app.canCopyBriefing)
                 Button(app.filesystem.verdictCount > 0

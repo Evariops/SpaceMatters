@@ -79,18 +79,126 @@ enum TreeQuery {
         path == base || path.hasPrefix(base == "/" ? "/" : base + "/")
     }
 
+    /// Every folder above `path`, nearest first, `/` last. `visit` returns
+    /// whether to go on.
+    static func forEachAncestor(of path: String, _ visit: (Substring) -> Bool) {
+        var rest = path.utf8[...]
+        while let slash = rest.lastIndex(of: UInt8(ascii: "/")), slash != rest.startIndex {
+            rest = rest[..<slash]
+            guard visit(Substring(rest)) else { return }
+        }
+        if path != "/", path.utf8.first == UInt8(ascii: "/") { _ = visit("/") }
+    }
+
+    /// Whether `path` is one of `bases` or lies below one. Asked for each of
+    /// thousands of paths, going up from the path beats comparing it with all.
+    static func covers(_ bases: Set<Substring>, _ path: String) -> Bool {
+        guard !bases.isEmpty else { return false }
+        if bases.contains(path[...]) { return true }
+        var covered = false
+        forEachAncestor(of: path) { covered = bases.contains($0); return !covered }
+        return covered
+    }
+
     /// Follow `path` down from `node`, which sits at `base`, name by name.
     /// Returns the last folder that is in the tree, and whether it is the one
     /// asked for; `nil` when `path` isn't below `base`.
     static func descend(from node: FSNode, at base: String, to path: String) -> (node: FSNode, exact: Bool)? {
-        guard covers(base, path) else { return nil }
-        guard path != base else { return (node, true) }
-        var current = node
-        for name in path.dropFirst(base == "/" ? 1 : base.count + 1).split(separator: "/") where name != "." {
-            guard let child = current.children.first(where: { $0.name == name }) else { return (current, false) }
-            current = child
+        var names = NameIndex()
+        return names.descend(from: node, at: base, to: path).map { ($0.node, $0.exact) }
+    }
+
+    /// Finding a sub-folder by its name, for many paths in a row. The first look
+    /// into a big folder goes through its children; from the second on they are
+    /// indexed — a burst inside a folder of 100,000 would otherwise read them all
+    /// for each change.
+    struct NameIndex {
+        private static let worthIndexing = 64
+        private var seen: Set<ObjectIdentifier> = []
+        private var byName: [ObjectIdentifier: [String: FSNode]] = [:]
+
+        mutating func child(named name: String, of node: FSNode) -> FSNode? {
+            let key = ObjectIdentifier(node)
+            if let known = byName[key] { return known[name] }
+            let children = node.children
+            if children.count >= Self.worthIndexing, !seen.insert(key).inserted {
+                let index = Dictionary(children.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+                byName[key] = index
+                return index[name]
+            }
+            return children.first { $0.name == name }
         }
-        return (current, true)
+
+        /// `TreeQuery.descend`, with what of `path` led to `node`, in the tree's
+        /// own spelling: an accented name can be written in two ways.
+        mutating func descend(
+            from node: FSNode, at base: String, to path: String
+        ) -> (node: FSNode, exact: Bool, names: [String])? {
+            guard TreeQuery.covers(base, path) else { return nil }
+            var current = node
+            var names: [String] = []
+            guard path != base else { return (node, true, names) }
+            for part in path.dropFirst(base == "/" ? 1 : base.count + 1).split(separator: "/") where part != "." {
+                guard let child = child(named: String(part), of: current) else { return (current, false, names) }
+                names.append(child.name)
+                current = child
+            }
+            return (current, true, names)
+        }
+    }
+
+    /// Turns paths of the disk into folders of a tree with one or several
+    /// starting points. Only reads the tree downwards, so it can run off the main
+    /// actor — as can the `realpath` it may need, which waits for as long as a
+    /// dead network volume does not answer.
+    struct Resolver {
+        struct Base {
+            let node: FSNode
+            /// How the starting point can be spelled in a path…
+            let path: String
+            /// …and how the tree spells it.
+            let treePath: String
+        }
+        struct Hit {
+            let node: FSNode
+            /// The node's own path.
+            let path: String
+            /// Whether it is the folder asked for, or the nearest one above it.
+            let exact: Bool
+        }
+        let bases: [Base]
+        /// Paths of a VM or an SSH host mean nothing to this Mac's symlinks.
+        let followsLinks: Bool
+        private var index = NameIndex()
+
+        init(bases: [Base], followsLinks: Bool) {
+            self.bases = bases
+            self.followsLinks = followsLinks
+        }
+
+        /// FSEvents reports *resolved* paths (`/private/var/…`) that wouldn't
+        /// match a starting point picked as `/var/…`, and people type `/var/log`
+        /// for what a scan of `/` holds under `/private`. The path as given goes
+        /// first: it is nearly always the tree's own spelling, and costs no
+        /// system call.
+        mutating func resolve(_ path: String) -> Hit? {
+            let hit = lookUp(path)
+            if hit?.exact == true || !followsLinks { return hit }
+            let canonical = TreeQuery.canonicalPath(path)
+            return canonical == path ? hit : lookUp(canonical)
+        }
+
+        /// The same without following any link.
+        mutating func lookUp(_ path: String) -> Hit? {
+            var best: Base?
+            for base in bases where TreeQuery.covers(base.path, path) {
+                if best.map({ base.path.utf8.count > $0.path.utf8.count }) ?? true { best = base }
+            }
+            guard let best, let hit = index.descend(from: best.node, at: best.path, to: path) else { return nil }
+            var treePath = best.treePath
+            for name in hit.names { treePath += (treePath == "/" ? "" : "/") + name }
+            return Hit(node: hit.node, path: treePath, exact: hit.exact)
+        }
     }
 
     /// Path mapping for a single-seed scan (`--mcp`, `--briefing`). The GUI has
@@ -139,6 +247,49 @@ enum TreeQuery {
     }
 
     // MARK: Rankings
+
+    /// The `limit` biggest of `items`, biggest first. Sizes are read once: a scan
+    /// may be changing them, and an order that moves under a sort is no order.
+    /// Picking 2,000 out of 100,000 does not take sorting 100,000.
+    static func largest<T>(_ items: [T], limit: Int, size: (T) -> Int64) -> [T] {
+        // A heap whose top is the smallest item kept. Ties go to the first met.
+        var heap: [(size: Int64, position: Int)] = []
+        guard limit > 0 else { return [] }
+        heap.reserveCapacity(min(limit, items.count))
+        func worse(_ a: (size: Int64, position: Int), _ b: (size: Int64, position: Int)) -> Bool {
+            a.size != b.size ? a.size < b.size : a.position > b.position
+        }
+        if items.count <= limit {
+            for (position, item) in items.enumerated() { heap.append((size(item), position)) }
+        } else {
+            func siftDown(from start: Int) {
+                var parent = start
+                while true {
+                    var smallest = parent
+                    for child in [2 * parent + 1, 2 * parent + 2] where child < heap.count {
+                        if worse(heap[child], heap[smallest]) { smallest = child }
+                    }
+                    guard smallest != parent else { return }
+                    heap.swapAt(parent, smallest)
+                    parent = smallest
+                }
+            }
+            for (position, item) in items.enumerated() {
+                let candidate = (size: size(item), position: position)
+                if heap.count < limit {
+                    heap.append(candidate)
+                    if heap.count == limit {
+                        for start in stride(from: limit / 2, through: 0, by: -1) { siftDown(from: start) }
+                    }
+                } else if worse(heap[0], candidate) {
+                    heap[0] = candidate
+                    siftDown(from: 0)
+                }
+            }
+        }
+        heap.sort { worse($1, $0) }
+        return heap.map { items[$0.position] }
+    }
 
     /// Every directory in the subtree, largest first.
     static func top(of root: FSNode, limit: Int, minBytes: Int64 = 0) -> [FSNode] {

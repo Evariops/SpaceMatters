@@ -37,6 +37,10 @@ enum BulkDeletion {
         return "\(Format.count(Int64(targets.count))) items (\(size))"
     }
 
+    /// What to say to someone who asks to delete before the scan is over.
+    static let refusalDuringScan =
+        "Nothing can be deleted while the scan is running. Wait for it to end, or stop it, then try again."
+
     /// The message for what stayed in place, in the words of each refusal.
     /// `nil` when everything went.
     static func report(_ problems: [String]) -> String? {
@@ -66,20 +70,15 @@ extension ScanController.RemovalOutcome {
     }
 }
 
-/// Moves resolved targets to the Trash, one after the other, and reports what
-/// did not go. Shared by the outline and both maps, so none of them can delete
+/// Moves resolved targets to the Trash, as one operation, and reports what did
+/// not go. Shared by the outline and both maps, so none of them can delete
 /// in silence.
 @MainActor
 enum TrashAction {
     static func run(_ targets: [ScanController.DeletionTarget], controller: ScanController,
                     report: @escaping (String) -> Void) {
         Task {
-            var problems: [String] = []
-            for target in targets {
-                if let problem = await controller.remove(target, permanently: false).problem {
-                    problems.append(problem)
-                }
-            }
+            let problems = await controller.remove(targets, permanently: false).compactMap(\.problem)
             if let message = BulkDeletion.report(problems) { report(message) }
         }
     }

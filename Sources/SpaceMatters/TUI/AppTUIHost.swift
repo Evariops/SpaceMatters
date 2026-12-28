@@ -37,7 +37,7 @@ final class AppTUIHost: TUIHost {
     // MARK: Sampling
 
     var status: TUIStatus {
-        var status = onMain { [scan] in
+        var (status, removal) = onMain { [scan] in
             var s = TUIStatus()
             switch scan.phase {
             case .idle: s.phase = .idle
@@ -58,11 +58,15 @@ final class AppTUIHost: TUIHost {
             s.isHostScan = scan.isHostScan
             s.canDelete = scan.isHostScan && scan.phase != .scanning
             s.failure = scan.failureMessage
-            return s
+            return (s, scan.removal)
         }
         lock.lock()
         status.busy = jobLabel
         lock.unlock()
+        if let removal, removal.total > 0, status.busy != nil {
+            status.busy = "Deleting \(TextCell.sanitize(removal.name)) — "
+                + "\(Format.count(removal.done)) of \(Format.count(removal.total)) items"
+        }
         // A job is tree surgery as often as not; nothing else may start one
         // while it runs.
         if status.busy != nil { status.canDelete = false }
@@ -219,8 +223,10 @@ final class AppTUIHost: TUIHost {
     }
 
     func copyBriefing() {
-        let ok = onMain { [scan] in scan.copyLLMBriefing() }
-        withLock { $0.note = ok ? "Briefing copied — paste it into any assistant" : "Nothing to copy yet" }
+        Task { @MainActor [weak self, scan] in
+            let copied = await scan.copyLLMBriefing()
+            self?.withLock { $0.note = copied ? "Briefing copied — paste it into any assistant" : "Nothing to copy yet" }
+        }
     }
 
     func reveal(_ path: String) {

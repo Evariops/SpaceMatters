@@ -39,7 +39,8 @@ Whatever produced the path, it must resolve, symbolic links included, to a place
 - What will be deleted is resolved when the menu opens or the key is pressed, never when the dialog is answered: the map and the outline can change in between.
 - The disk is then checked against what was resolved: if the item is gone, or a file has taken the place of a folder, nothing is deleted. A folder since replaced by a symbolic link never leads to the link's target.
 - Shapes that stand for *part* of a folder — its loose files, the merged tail of a ring — do not offer to delete it.
-- Moving to the Trash is immediate up to 10 items and 1 GiB, and asks beyond. Deleting for good always asks, with the full path.
+- Moving to the Trash is immediate up to 10 items and 1 GiB, and asks beyond, whether it comes from the keyboard or from a menu. Deleting for good always asks, with the full path.
+- Several items are one operation, with its progress and a Stop button. Stopping leaves alone the items it had not reached; in the middle of a folder being deleted for good, what is gone is gone, and the folder is read again to show what is left.
 - Never during a scan, never on a VM or SSH scan, never the folder or the disk that was scanned.
 - In a terminal, a confirmation only accepts a key pressed after it is on screen.
 

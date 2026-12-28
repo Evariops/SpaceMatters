@@ -78,6 +78,10 @@ private struct FilesystemResultView: View {
                 Divider().overlay(theme.separator)
             }
 
+            if let removal = controller.removal {
+                RemovalBanner(removal: removal, stop: controller.stopRemoval)
+            }
+
             if controller.diskChanged || controller.isRefreshing {
                 DiskChangedBanner(controller: controller)
                 Divider().overlay(theme.separator)
@@ -168,24 +172,76 @@ private struct DiskChangedBanner: View {
                 .font(theme.font(11))
                 .foregroundStyle(theme.textPrimary)
             Spacer(minLength: 8)
-            Button {
-                if rootGone { controller.rescan() }
-                else { Task { await controller.refreshDirty() } }
-            } label: {
-                HStack(spacing: 5) {
-                    if refreshing { ProgressView().controlSize(.mini) }
-                    Text(refreshing ? "Refreshing…" : (rootGone ? "Rescan" : "Refresh"))
+            if refreshing {
+                ProgressView().controlSize(.small)
+                Button(controller.stopRefreshRequested ? "Stopping…" : "Stop") { controller.stopRefreshing() }
+                    .disabled(controller.stopRefreshRequested)
+                    .help("Keep the previous figures of the folders that haven't been read yet.")
+            } else {
+                Button(rootGone ? "Rescan" : "Refresh") {
+                    if rootGone { controller.rescan() }
+                    else { Task { await controller.refreshDirty() } }
                 }
+                .buttonStyle(PrimaryButtonStyle())
+                .help(rootGone
+                      ? "The scanned folder is gone — measure again from its current state."
+                      : "Re-measure only the folders that changed, instead of the whole disk.")
             }
-            .buttonStyle(PrimaryButtonStyle())
-            .disabled(refreshing)
-            .help(rootGone
-                  ? "The scanned folder is gone — measure again from its current state."
-                  : "Re-measure only the folders that changed, instead of the whole disk.")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(theme.accent.opacity(0.10))
+    }
+}
+
+/// A deletion that takes a while: how far it is, and a way to stop it. Most are
+/// over before there is anything to say.
+private struct RemovalBanner: View {
+    let removal: ScanController.RemovalProgress
+    let stop: () -> Void
+    @State private var isLong = false
+    @Environment(\.theme) private var theme
+
+    private var message: String {
+        let rank = removal.count > 1 ? " (\(removal.rank) of \(removal.count))" : ""
+        guard removal.permanently else { return "Moving “\(removal.name)” to the Trash\(rank)…" }
+        let deleting = "Deleting “\(removal.name)”\(rank)"
+        guard removal.total > 0 else { return deleting + "…" }
+        return deleting + " — \(Format.count(removal.done)) of \(Format.count(removal.total)) items"
+    }
+
+    /// One item on its way to the Trash goes in one step.
+    private var canStop: Bool { removal.count > removal.rank || removal.total > 0 }
+
+    var body: some View {
+        ZStack {
+            Color.clear.frame(height: 0).task {
+                try? await Task.sleep(for: .milliseconds(500))
+                isLong = !Task.isCancelled
+            }
+            if isLong {
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(verbatim: message)
+                            .font(theme.font(11).monospacedDigit())
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 8)
+                        if canStop {
+                            Button(removal.isStopping ? "Stopping…" : "Stop", action: stop)
+                                .disabled(removal.isStopping)
+                                .help("Stop here: what is already gone stays gone, the rest stays in place.")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(theme.accent.opacity(0.10))
+                    Divider().overlay(theme.separator)
+                }
+            }
+        }
     }
 }
 
@@ -499,7 +555,12 @@ private struct ToolbarBar: View {
 
     private var searchField: some View {
         HStack(spacing: 5) {
-            Image(systemName: "magnifyingglass").font(theme.font(11)).foregroundStyle(theme.textSecondary)
+            if controller.searchInProgress, !controller.isScanning {
+                ProgressView().controlSize(.mini).frame(width: theme.scaled(11))
+                    .accessibilityLabel("Searching")
+            } else {
+                Image(systemName: "magnifyingglass").font(theme.font(11)).foregroundStyle(theme.textSecondary)
+            }
             TextField("Search folders…", text: $searchText)
                 .textFieldStyle(.plain)
                 .font(theme.font(12))
