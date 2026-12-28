@@ -23,11 +23,7 @@ import simd
     private func scanned(_ url: URL) async -> ScanController {
         let controller = ScanController()
         controller.scan(url: url)
-        let deadline = Date().addingTimeInterval(5)
-        while controller.phase == .scanning && Date() < deadline {
-            pumpMainRunLoop()
-            await Task.yield()
-        }
+        await waitOnMain { controller.phase != .scanning }
         return controller
     }
 
@@ -232,11 +228,7 @@ import simd
                            verdict: .safe, reason: "regenerable") != nil)
 
         c.rescan()
-        let deadline = Date().addingTimeInterval(5)
-        while c.phase == .scanning && Date() < deadline {
-            pumpMainRunLoop()
-            await Task.yield()
-        }
+        await waitOnMain { c.phase != .scanning }
         #expect(c.verdictCount == 1)
         let caches = try #require(c.root?.children.first { $0.name == "caches" })
         #expect(c.verdict(for: caches)?.verdict == .safe)
@@ -258,11 +250,7 @@ import simd
         let c2 = await scanned(root)
         _ = c2
         c.scan(url: root)
-        let deadline = Date().addingTimeInterval(5)
-        while c.phase == .scanning && Date() < deadline {
-            pumpMainRunLoop()
-            await Task.yield()
-        }
+        await waitOnMain { c.phase != .scanning }
         #expect(c.verdictCount == 0)
     }
 
@@ -279,11 +267,7 @@ import simd
 
         // Switching folders without going Home is still a different analysis.
         c.scan(url: other)
-        let deadline = Date().addingTimeInterval(5)
-        while c.phase == .scanning && Date() < deadline {
-            pumpMainRunLoop()
-            await Task.yield()
-        }
+        await waitOnMain { c.phase != .scanning }
         #expect(c.verdictCount == 0)
         #expect(c.showVerdictsOnly == false)
     }

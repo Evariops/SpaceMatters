@@ -31,11 +31,7 @@ import Foundation
     /// these tests don't choose.
     static func waitForScan(_ c: ScanController, timeout: TimeInterval = 5, live: Bool = false) async {
         if !live { c.suspendLiveWatching() }
-        let deadline = Date().addingTimeInterval(timeout)
-        while c.phase == .scanning && Date() < deadline {
-            pumpMainRunLoop()
-            await Task.yield()
-        }
+        await waitOnMain(timeout: timeout) { c.phase != .scanning }
     }
 
     static func child(_ node: FSNode, _ name: String) -> FSNode? {
@@ -243,12 +239,7 @@ import Foundation
         // External change: a new file appears under `sub`. SPEC-11: it lands in
         // the map by itself, silently.
         try Data(count: 200_000).write(to: root.appendingPathComponent("sub/big.new"))
-        let deadline = Date().addingTimeInterval(10)
-        while c.root!.aggPhysical.load(ordering: .relaxed) <= physBefore + 200_000
-            && Date() < deadline {
-            pumpMainRunLoop(for: 0.05)
-            await Task.yield()
-        }
+        await waitOnMain(timeout: 10) { c.root!.aggPhysical.load(ordering: .relaxed) > physBefore + 200_000 }
         #expect(c.root!.aggPhysical.load(ordering: .relaxed) > physBefore + 200_000,
                 "the external write should reconcile without any user action")
         #expect(!c.diskChanged)   // and without the banner
@@ -271,12 +262,7 @@ import Foundation
         c.expanded.insert(sibling)
         // File listings load off the main actor: poll until the listing lands.
         var files = c.filesIn(sibling)
-        let deadline = Date().addingTimeInterval(5)
-        while files.isEmpty && Date() < deadline {
-            await Task.yield()
-            pumpMainRunLoop()
-            files = c.filesIn(sibling)
-        }
+        await waitOnMain { files = c.filesIn(sibling); return !files.isEmpty }
         #expect(files.contains { $0.name == ".localized" })   // listed on disk…
 
         let rows = c.visibleRows()
@@ -295,12 +281,7 @@ import Foundation
         let sibling = try #require(Self.child(c.root!, "sibling"))
         // File listings load off the main actor now: poll until it lands.
         var files = c.filesIn(sibling)
-        let deadline = Date().addingTimeInterval(5)
-        while files.isEmpty && Date() < deadline {
-            await Task.yield()
-            pumpMainRunLoop()
-            files = c.filesIn(sibling)
-        }
+        await waitOnMain { files = c.filesIn(sibling); return !files.isEmpty }
         let file = try #require(files.first)
         let rootPhysicalBefore = c.root!.aggPhysical.load(ordering: .relaxed)
 

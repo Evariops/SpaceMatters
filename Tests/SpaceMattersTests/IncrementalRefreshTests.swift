@@ -44,11 +44,7 @@ import Foundation
     /// Pump the run loop + yield until `cond` holds (the silent reconciler runs
     /// as MainActor tasks — it needs the actor to breathe).
     static func waitUntil(timeout: TimeInterval = 5, _ cond: () -> Bool) async {
-        let end = Date().addingTimeInterval(timeout)
-        while !cond() && Date() < end {
-            pumpMainRunLoop()
-            await Task.yield()
-        }
+        await waitOnMain(timeout: timeout, until: cond)
     }
 
     // MARK: Re-stat: pure file deltas, no sub-scan

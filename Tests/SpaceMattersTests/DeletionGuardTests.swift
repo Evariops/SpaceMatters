@@ -43,13 +43,12 @@ import Foundation
     /// Wait for a streamed child node to land in the live tree (records are
     /// parsed off-main; pump the run loop like `NavigationTests.waitForScan`).
     static func waitForChild(_ c: ScanController, _ name: String, timeout: TimeInterval = 5) async -> FSNode? {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if let hit = c.root.flatMap({ NavigationTests.child($0, name) }) { return hit }
-            pumpMainRunLoop()
-            await Task.yield()
+        var hit: FSNode?
+        await waitOnMain(timeout: timeout) {
+            hit = c.root.flatMap { NavigationTests.child($0, name) }
+            return hit != nil
         }
-        return nil
+        return hit
     }
 
     /// A remote scan's paths must never be handed to the local FileManager: if
