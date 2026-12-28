@@ -14,25 +14,32 @@ struct KubernetesResultView: View {
             toolbar
             Divider().overlay(theme.separator)
 
-            if controller.pvcs.isEmpty {
-                VStack(spacing: 10) {
-                    if controller.state == .loading {
-                        ProgressView()
-                        Text("Querying \(controller.contextName)…")
-                            .font(theme.font(12)).foregroundStyle(theme.textSecondary)
-                    } else {
-                        // .ready with no PVCs: an empty/inaccessible context, not a
-                        // hang. (A dead context now times out via ProcessRunner.)
+            if case .failed(let reason) = controller.state {
+                FailurePane(title: "“\(controller.contextName)” did not list its volume claims", message: reason,
+                            retry: { controller.refresh() })
+            } else if !controller.hasContent {
+                WaitingPane(title: "Asking “\(controller.contextName)” for its volume claims…",
+                            step: controller.step, stop: { controller.cancelLoad() })
+            } else if controller.pvcs.isEmpty {
+                // The cluster answered, and this is the answer.
+                VStack(spacing: 0) {
+                    VStack(spacing: 10) {
                         Image(systemName: "tray")
                             .font(theme.font(28)).foregroundStyle(theme.textSecondary)
-                        Text("No PVCs in “\(controller.contextName)”")
+                        Text("No volume claims in “\(controller.contextName)”")
                             .font(theme.font(13, .medium)).foregroundStyle(theme.textPrimary)
-                        Text("The context has no PersistentVolumeClaims, or access to them was denied.")
+                        Text("The cluster answered: it has no PersistentVolumeClaim in any namespace.")
                             .font(theme.font(11)).foregroundStyle(theme.textSecondary)
                             .multilineTextAlignment(.center)
+                        if !controller.reclaimablePVs.isEmpty {
+                            Text("\(controller.reclaimablePVs.count) released or available volumes still hold "
+                                 + "\(Format.bytes(controller.reclaimableBytes)).")
+                                .font(theme.font(11)).foregroundStyle(theme.textPrimary)
+                        }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ProblemLines(problems: controller.problems)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(theme.windowBackground)
             } else {
                 summaryStrip
@@ -43,6 +50,7 @@ struct KubernetesResultView: View {
                     K8sTreemap(controller: controller)
                         .frame(minWidth: theme.scaled(360))
                 }
+                ProblemLines(problems: controller.problems)
             }
         }
         .background(theme.windowBackground)
@@ -54,16 +62,14 @@ struct KubernetesResultView: View {
                 .buttonStyle(.plain).foregroundStyle(theme.textPrimary)
             Button(action: controller.refresh) { Label("Refresh", systemImage: "arrow.clockwise") }
                 .buttonStyle(.plain).foregroundStyle(theme.textPrimary)
+                .disabled(controller.state == .loading)
+                .help("Ask the cluster again (⌘R)")
             Divider().frame(height: theme.scaled(22)).overlay(theme.separator)
             Text(controller.contextName)
                 .font(theme.font(13, .semibold)).foregroundStyle(theme.textPrimary)
 
-            if controller.state == .loading {
-                ProgressView().controlSize(.small).scaleEffect(0.8)
-                if controller.nodesTotal > 0 {
-                    Text("usage \(controller.nodesScanned)/\(controller.nodesTotal) nodes")
-                        .font(theme.font(10)).foregroundStyle(theme.textSecondary)
-                }
+            if controller.state == .loading, controller.hasContent {
+                RefreshStatus(step: loadStep, stop: { controller.cancelLoad() })
             }
 
             Spacer()
@@ -84,6 +90,12 @@ struct KubernetesResultView: View {
         .font(theme.font(13)).controlSize(theme.controlSize)
         .padding(.horizontal, 14).padding(.vertical, 9)
         .background(theme.panelBackground)
+    }
+
+    private var loadStep: String? {
+        controller.nodesTotal > 0
+            ? "Reading live usage — \(controller.nodesScanned) of \(controller.nodesTotal) nodes"
+            : controller.step
     }
 
     private var summaryStrip: some View {
@@ -405,9 +417,10 @@ private struct K8sTreemap: View {
             }
             .onAppear { lastSize = geo.size; tiles = computeTiles(size: geo.size) }
             .onChange(of: geo.size) { _, s in lastSize = s; tiles = computeTiles(size: s) }
-            .onChange(of: controller.pvcs.count) { _, _ in tiles = computeTiles(size: lastSize) }
+            // The claims themselves, not how many: a refresh replaces them with as
+            // many others, and each node that answers fills some in.
+            .onChange(of: controller.pvcs) { _, _ in tiles = computeTiles(size: lastSize) }
             .onChange(of: controller.metric) { _, _ in tiles = computeTiles(size: lastSize) }
-            .onChange(of: controller.nodesScanned) { _, _ in tiles = computeTiles(size: lastSize) }
         }
     }
 

@@ -507,6 +507,49 @@ import Foundation
         #expect(text(app.render(width: 100, height: 12)).contains("Still measuring"))
     }
 
+    /// The Trash is measured long before the last search lands: what is ticked is
+    /// what has to be known.
+    @Test func whatIsMeasuredNeedNotWaitForTheRest() {
+        let host = FakeHost()
+        func row(_ id: String, _ size: TUICleanupRow.Size, selected: Bool) -> TUICleanupRow {
+            TUICleanupRow(id: id, name: id, category: "System", note: "", nativeLabel: nil,
+                          regenerable: true, size: size, selected: selected)
+        }
+        host.cleanup = TUICleanupState(phase: .sizing, rows: [
+            row("trash", .sized(1 << 30), selected: true), row("tmp", .searching, selected: false)])
+        let app = TUIApp(host: host)
+        app.start(.cleanup)
+        app.refresh()
+        press(app, [.enter])
+        #expect(text(app.render(width: 100, height: 24)).contains("Deleted for good"))
+        press(app, [.char("y")])
+        #expect(host.cleaned == 1)
+
+        // Ticked before a refresh, and not measured again yet.
+        host.cleanup.rows[0].size = .pending
+        app.refresh()
+        press(app, [.enter])
+        #expect(text(app.render(width: 100, height: 24)).contains("Still measuring"))
+        press(app, [.char("y")])
+        #expect(host.cleaned == 1)
+    }
+
+    @Test func aRunningCleanSaysWhereItIsAndCanBeStopped() {
+        let host = FakeHost()
+        let app = TUIApp(host: host)
+        app.start(.cleanup)
+        app.refresh()
+        press(app, [.char("s")]) // nothing to stop
+        #expect(host.stopped == 0)
+        host.cleanup = TUICleanupState(phase: .cleaning, rows: [], progress: "Homebrew — 3 of 7")
+        app.refresh()
+        let screen = text(app.render(width: 100, height: 24))
+        #expect(screen.contains("Homebrew — 3 of 7"))
+        #expect(screen.contains("s stop"))
+        press(app, [.char("s")])
+        #expect(host.stopped == 1)
+    }
+
     /// Discovered targets arrive at the end of the controller's list; on
     /// screen they sit in their own section, which is listed once.
     @Test func cleanupSectionsAreListedOnce() {
@@ -957,6 +1000,7 @@ final class FakeHost: TUIHost {
     var files: [TUIFile] = []
     var sources = TUISources(loaded: true)
     var cleanup = TUICleanupState()
+    var stopped = 0
     var table: TUITable?
     var notes: [String] = []
     /// Paths that left the scan since the screen was drawn.
@@ -1036,6 +1080,7 @@ final class FakeHost: TUIHost {
     func toggleCleanup(_ id: String) { toggled.append(id) }
     func toggleAllCleanup() { toggled.append("*") }
     func cleanSelected() { cleaned += 1 }
+    func stopCleaning() { stopped += 1 }
 
     func loadTable(_ kind: TUITableKind) {}
     func table(_ kind: TUITableKind) -> TUITable? { table }

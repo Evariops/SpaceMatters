@@ -7,9 +7,20 @@ import Observation
 @MainActor
 @Observable
 final class ContainerController {
-    enum State: Equatable { case idle, loading, ready }
+    enum State: Equatable {
+        case idle, loading, ready
+        /// The engine did not say what it holds; the message names the cause.
+        case failed(String)
+    }
 
     private(set) var state: State = .idle
+    /// True once this engine has answered: a refresh works behind what is on
+    /// screen rather than in place of it.
+    private(set) var hasContent = false
+    /// What the engine is being asked right now.
+    private(set) var step: String?
+    /// What it would not say, while it answered the rest.
+    private(set) var problems: [String] = []
     private(set) var engineName = ""
     private(set) var df: [CDFRow] = []
     private(set) var images: [CImage] = []
@@ -24,14 +35,27 @@ final class ContainerController {
     /// as an alert — a prune that dies silently looks like a button that does
     /// nothing.
     private(set) var actionError: String?
-    /// Label of the cleanup action currently running; disables the others.
+    /// Label of the cleanup action currently running; disables the others. It
+    /// outlives the screen: going Home neither stops an action nor forgets it.
     private(set) var runningAction: String?
+    /// The engine it runs on — not always the one on screen by now.
+    private(set) var runningEngine = ""
+    /// The user asked it to stop, and the tool has not ended yet.
+    private(set) var isStoppingAction = false
+    /// How the last action ended, when it did not fail.
+    private(set) var lastOutcome: String?
 
     var expandedImages: Set<String> = []
     /// Image groups the user has opened. Collapsed by default: the point of
     /// grouping is that forty rebuilds of one tag arrive as one line.
     var expandedGroups: Set<String> = []
-    private(set) var layerCache: [String: [CLayer]] = [:]
+
+    enum Layers: Equatable {
+        case loading
+        case loaded([CLayer])
+        case failed(String)
+    }
+    private(set) var layerCache: [String: Layers] = [:]
 
     /// Images collapsed onto the identity they resolve to, largest first.
     ///
@@ -54,47 +78,112 @@ final class ContainerController {
     /// Superseded-load guard (same pattern as the Kubernetes and Cleanup modes):
     /// a slow stale snapshot must never overwrite a newer engine's data.
     @ObservationIgnored private var loadID = 0
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var layerTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var action: Task<Void, Never>?
+    /// Whether the mode is on screen: an action that ends after the user left has
+    /// nothing to refresh.
+    @ObservationIgnored private var isOpen = false
 
     var imagesRow: CDFRow? { df.first { $0.type.lowercased().contains("image") } }
     var containersRow: CDFRow? { df.first { $0.type.lowercased().contains("container") } }
     var volumesRow: CDFRow? { df.first { $0.type.lowercased().contains("volume") } }
 
+    /// One action at a time, and only on a list that is up to date: what a
+    /// confirmation names has to be what the engine still holds.
+    var canAct: Bool { runningAction == nil && state == .ready }
+    var canRefresh: Bool { runningAction == nil && state != .loading }
+
     func load(engine: ContainerEngine) {
         self.engine = engine
+        isOpen = true
         engineName = engine.displayName
-        state = .loading
+        hasContent = false
         df = []; images = []; containers = []; volumes = []
         machineDisk = nil; lastTrimFreed = nil
         expandedImages = []; expandedGroups = []; layerCache = [:]
-        actionError = nil
-        runningAction = nil
-        loadID += 1
-        let id = loadID
-        Task { await reload(id) }
+        reload()
     }
 
+    /// Ask again, behind what is on screen: it stays, open rows included, until
+    /// the new answer replaces it.
     func refresh() {
-        guard let engine else { return }
-        load(engine: engine)
+        guard engine != nil, canRefresh else { return }
+        lastOutcome = nil
+        reload()
     }
 
-    /// Leaving the mode: orphan any in-flight reload or action result so a slow
-    /// stale snapshot can't overwrite whatever the user looks at next.
+    /// Give up on a load that takes too long. What was there before stays.
+    func cancelLoad() {
+        guard state == .loading else { return }
+        endLoad()
+        if hasContent {
+            state = .ready
+            problems = ["Stopped before \(engineName) had answered — these are the previous figures."]
+        } else {
+            state = .failed("Stopped before \(engineName) had answered.")
+        }
+    }
+
+    /// Leaving the mode: a load has nobody left to answer. An action the user
+    /// confirmed goes on, and what became of it is told on the way back — unless
+    /// it was already on screen.
     func stop() {
-        loadID += 1
-        runningAction = nil
+        isOpen = false
+        endLoad()
+        layerTasks.values.forEach { $0.cancel() }
+        layerTasks = [:]
+        if runningAction == nil { lastOutcome = nil }
+        state = .idle
     }
 
-    private func reload(_ id: Int) async {
-        guard let engine else { return }
-        let snapshot = await Task.detached(priority: .userInitiated) { ContainerQueries.fetchAll(engine) }.value
-        guard id == loadID else { return } // superseded (engine switched / mode left)
-        df = snapshot.df
-        images = snapshot.images.sorted { $0.size > $1.size }
-        containers = snapshot.containers.sorted { $0.size > $1.size }
-        volumes = snapshot.volumes.sorted { $0.size > $1.size }
-        machineDisk = snapshot.machineDisk
-        state = .ready
+    private func endLoad() {
+        loadID += 1
+        loadTask?.cancel()
+        loadTask = nil
+        step = nil
+    }
+
+    @discardableResult
+    private func reload() -> Task<Void, Never>? {
+        guard let engine else { return nil }
+        endLoad()
+        let id = loadID
+        state = .loading
+        problems = []
+        let task = Task { await self.fetch(engine, id: id) }
+        loadTask = task
+        return task
+    }
+
+    private func fetch(_ engine: ContainerEngine, id: Int) async {
+        do {
+            let snapshot = try await ContainerQueries.fetchAll(engine) { [weak self] step in
+                await self?.report(step, id: id)
+            }
+            guard id == loadID else { return } // superseded (engine switched / mode left)
+            df = snapshot.df
+            images = snapshot.images.sorted { $0.size > $1.size }
+            containers = snapshot.containers.sorted { $0.size > $1.size }
+            volumes = snapshot.volumes.sorted { $0.size > $1.size }
+            machineDisk = snapshot.machineDisk
+            problems = snapshot.problems
+            hasContent = true
+            state = .ready
+        } catch {
+            guard id == loadID else { return }
+            if hasContent {
+                problems = ["Could not refresh — \(VMProbe.reason(error)). These are the previous figures."]
+                state = .ready
+            } else {
+                state = .failed(VMProbe.reason(error))
+            }
+        }
+        step = nil
+    }
+
+    private func report(_ step: String, id: Int) {
+        if id == loadID { self.step = step }
     }
 
     // MARK: Layers (lazy)
@@ -116,17 +205,27 @@ final class ContainerController {
         }
     }
 
-    func layers(for image: CImage) -> [CLayer] { layerCache[image.id] ?? [] }
+    func layers(for image: CImage) -> Layers { layerCache[image.id] ?? .loading }
 
-    private func loadLayersIfNeeded(_ image: CImage) {
-        guard layerCache[image.id] == nil, let engine else { return }
-        let id = loadID
-        Task {
-            let layers = await Task.detached(priority: .userInitiated) {
-                ContainerQueries.history(engine, imageID: image.id)
-            }.value
-            guard id == loadID else { return }
+    /// Also what "Try Again" calls: a failure is remembered to be shown, never as
+    /// an answer.
+    func loadLayersIfNeeded(_ image: CImage) {
+        guard let engine else { return }
+        switch layerCache[image.id] {
+        case .loading, .loaded: return
+        case .failed, nil: break
+        }
+        layerCache[image.id] = .loading
+        layerTasks[image.id] = Task {
+            let layers: Layers
+            do {
+                layers = .loaded(try await ContainerQueries.history(engine, imageID: image.id))
+            } catch {
+                layers = .failed(VMProbe.reason(error))
+            }
+            guard !Task.isCancelled, layerCache[image.id] == .loading else { return }
             layerCache[image.id] = layers
+            layerTasks[image.id] = nil
         }
     }
 
@@ -153,7 +252,6 @@ final class ContainerController {
     func pruneVolumes() {
         run("Reclaim unused volumes", ["volume", "prune"] + (engine?.kind == .docker ? ["--all"] : []) + ["-f"])
     }
-    func removeContainer(_ container: CContainer) { run("Remove container", ["rm", "-f", container.id]) }
 
     /// Return the guest's free blocks to the host, shrinking the machine's
     /// sparse disk image.
@@ -173,51 +271,88 @@ final class ContainerController {
     /// returned in testing. Only the before/after `st_blocks` of the image is
     /// the truth.
     func trimMachineDisk() {
-        guard let engine, engine.kind == .podman, let disk = machineDisk,
-              runningAction == nil else { return }
-        runningAction = "Reclaim host disk"
-        actionError = nil
-        lastTrimFreed = nil
-        let id = loadID
-        Task {
-            let before = disk.onDisk
-            // `/` and `/var` are the same XFS filesystem on a CoreOS machine;
-            // trimming one covers both.
-            let result = await ProcessRunner.run(
-                engine.executable, ["machine", "ssh", disk.machine, "sudo", "fstrim", "/var"],
-                timeout: 600)
-            guard id == loadID else { return }
-            runningAction = nil
-            if result.ok {
-                // Off the main actor: this asks the podman CLI again.
-                let after = await Task.detached(priority: .userInitiated) {
-                    ContainerQueries.machineDisk(engine)
-                }.value
-                guard id == loadID else { return }
-                lastTrimFreed = max(0, before - (after?.onDisk ?? before))
-            } else {
-                actionError = "Reclaim host disk failed: \(result.diagnostic)"
-            }
-            await reload(id)
+        guard let engine, engine.kind == .podman, let disk = machineDisk else { return }
+        // `/` and `/var` are the same XFS filesystem on a CoreOS machine;
+        // trimming one covers both.
+        perform("Reclaim host disk", ["machine", "ssh", disk.machine, "sudo", "fstrim", "/var"]) { [weak self] in
+            // Asks the podman CLI again, whether or not the screen is still open.
+            guard let after = try? await ContainerQueries.machineDisk(engine) else { return nil }
+            let freed = max(0, disk.onDisk - after.onDisk)
+            self?.lastTrimFreed = freed
+            return freed > 0 ? "\(Format.bytes(freed)) returned to the Mac" : "nothing to give back yet"
         }
     }
 
     func clearActionError() { actionError = nil }
 
+    /// End the running action. What the engine already removed stays removed.
+    func stopAction() {
+        guard runningAction != nil else { return }
+        isStoppingAction = true
+        action?.cancel()
+    }
+
+    func dismissOutcome() { lastOutcome = nil }
+
     private func run(_ label: String, _ args: [String]) {
-        guard let engine, runningAction == nil else { return }
+        let before = heldBytes, target = engine?.id
+        perform(label, args) { [weak self] in
+            guard let self, self.engine?.id == target,
+                  let before, let after = self.heldBytes, before > after else { return nil }
+            return "\(Format.bytes(before - after)) freed inside \(self.engineName)"
+        }
+    }
+
+    /// Everything the engine says it stores. Nil when it did not say.
+    private var heldBytes: Int64? { df.isEmpty ? nil : df.reduce(0) { $0 + $1.size } }
+
+    /// `measure` runs once the lists are up to date again, and says what the
+    /// action achieved. Until then the action still counts as running: the rows it
+    /// removed are on screen, and a second one would act on them.
+    private func perform(_ label: String, _ args: [String], measure: @escaping @MainActor () async -> String?) {
+        guard let engine, canAct else { return }
+        // The screen may show the other engine by the time this ends.
+        func named(_ text: String) -> String {
+            isOpen && self.engine?.id == engine.id ? text : "\(engine.displayName) — \(text)"
+        }
         runningAction = label
+        isStoppingAction = false
+        runningEngine = engine.displayName
         actionError = nil
+        lastOutcome = nil
         // A prune frees guest space and leaves the host image untouched, so the
         // previous trim's figure would now be describing a stale state.
         lastTrimFreed = nil
-        let id = loadID
-        Task {
+        action = Task {
             let result = await ProcessRunner.run(engine.executable, args, timeout: 600)
-            guard id == loadID else { return } // mode was left meanwhile
+            // Read now: the rest of the way is not something to stop.
+            let stopped = Task.isCancelled
+            if stopped {
+                lastOutcome = named("\(label): stopped — what was already removed stays removed")
+            } else if !result.ok {
+                actionError = named("\(label) failed: \(result.diagnostic)")
+            }
+            if isOpen, self.engine?.id == engine.id { await reload()?.value }
+            if !stopped, result.ok {
+                let achieved = await measure()
+                lastOutcome = named("\(label): \(achieved ?? "done")")
+            }
             runningAction = nil
-            if !result.ok { actionError = "\(label) failed: \(result.diagnostic)" }
-            await reload(id)
+            action = nil
         }
     }
+
+    // MARK: What a prune takes
+
+    /// The names a confirmation shows: the first ten, then how many more there
+    /// are. `total` is the engine's own count, for when it named fewer.
+    static func listed(_ names: [String], total: Int, limit: Int = 10) -> String {
+        guard !names.isEmpty else { return "" }
+        let more = max(total, names.count) - min(names.count, limit)
+        return names.prefix(limit).joined(separator: "\n") + (more > 0 ? "\nand \(more) more" : "")
+    }
+
+    /// Nothing references these: what a prune of each kind removes.
+    var unusedVolumes: [CVolume] { volumes.filter { !$0.inUse } }
+    var stoppedContainers: [CContainer] { containers.filter { !$0.running } }
 }

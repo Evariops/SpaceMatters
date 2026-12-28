@@ -18,9 +18,9 @@ The home screen lists everything worth analyzing, not just volumes.
 
 ![Home screen: internal disk, Low-Hanging Fruits safe cleanup, Podman virtual machines and Kubernetes contexts](docs/screenshots/home.webp)
 
-- **Low-Hanging Fruits** — a cleanup pass over the usual suspects: Trash, `DerivedData`, npm and NuGet caches, stale files in `/tmp` and `$TMPDIR`, and friends. Caches come back on demand. The rows that may not (Trash, temporary leftovers, orphaned editor state, the Maven repository, which can hold JARs installed by hand) are marked "not only a cache" and never swept up by Select all. What makes a folder eligible is checked again right before it is removed ([the rules](docs/specs/SPEC-16-what-may-be-deleted.md)).
+- **Low-Hanging Fruits** — a cleanup pass over the usual suspects: Trash, `DerivedData`, npm and NuGet caches, stale files in `/tmp` and `$TMPDIR`, and friends. Caches come back on demand. The rows that may not (Trash, temporary leftovers, orphaned editor state, the Maven repository, which can hold JARs installed by hand) are marked "not only a cache" and never swept up by Select all. Cleaning deletes for good, without going through the Trash: it asks first, shows how far it is, can be stopped, and says target by target what went and what stayed. What makes a folder eligible is checked again right before it is removed ([the rules](docs/specs/SPEC-16-what-may-be-deleted.md)).
 - **Virtual machines** — Podman machines, scanned from inside the VM.
-- **Containers** — images, layers, containers and volumes of Podman or Docker, with what each one really frees, and a prune that says how much it is about to take.
+- **Containers** — images, layers, containers and volumes of Podman or Docker, with what each one really frees, and a prune that says how much it is about to take, and names the volumes.
 - **Kubernetes** — pick a kube context and see every PVC by namespace, provisioned capacity against actual usage, as the same treemap.
 
 ![Kubernetes view: 26 PVCs across 8 namespaces, capacity vs. used, with a per-PVC treemap](docs/screenshots/kubernetes-pvcs.webp)

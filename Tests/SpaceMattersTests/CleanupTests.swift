@@ -846,6 +846,7 @@ import Synchronization
                     placeholders: [found.placeholder("searching…"), ghost.placeholder("searching…")],
                     run: { gate.wait(); return [found] })]
             },
+            patience: 60, // a busy machine is not what this is about
             journal: { _ in })
         c.load()
         #expect(c.rows.map(\.id) == ["test-cache", "found", "ghost"])

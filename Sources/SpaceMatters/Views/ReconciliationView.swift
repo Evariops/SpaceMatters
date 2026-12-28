@@ -8,7 +8,16 @@ struct ReconciliationButton: View {
     @Environment(\.theme) private var theme
     @State private var showing = false
     @State private var recon: Reconciliation?
+    /// The scan `recon` was worked out for: figures of another one are not shown
+    /// while the new ones are on their way.
+    @State private var measured: Subject?
     @State private var loading = false
+
+    private struct Subject: Equatable {
+        let volume: URL
+        let scanned: Int64
+        let skipped: Int64
+    }
 
     var body: some View {
         Button { showing = true } label: {
@@ -27,15 +36,17 @@ struct ReconciliationButton: View {
     }
 
     private func load() async {
-        guard let vol = controller.lastVolumes.first else { return }
+        guard let volume = controller.lastVolumes.first else { return }
+        let subject = Subject(volume: volume.url, scanned: controller.totalPhysical, skipped: controller.errorCount)
+        if measured != subject { recon = nil }
         loading = true
-        defer { loading = false }
-        let url = vol.url
-        let scanned = controller.totalPhysical
-        let skipped = controller.errorCount
-        recon = await Task.detached(priority: .utility) {
-            Reconciliation.compute(volumeURL: url, scannedPhysical: scanned, skippedPaths: skipped)
-        }.value
+        let result = await Reconciliation.compute(
+            volumeURL: subject.volume, scannedPhysical: subject.scanned, skippedPaths: subject.skipped)
+        // Closed meanwhile, and perhaps opened again: this answer is a partial one.
+        guard !Task.isCancelled else { return }
+        recon = result
+        measured = subject
+        loading = false
     }
 }
 
@@ -78,8 +89,9 @@ private struct ReconciliationPanel: View {
                     Text("Measuring Trash and snapshots…").font(theme.font(11)).foregroundStyle(theme.textSecondary)
                 }
             } else {
-                Text("Reconciliation is only available for whole-volume scans.")
+                Text("The volume does not say how much of it is used, or did not answer in time.")
                     .font(theme.font(11)).foregroundStyle(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(16)

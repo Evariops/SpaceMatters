@@ -117,7 +117,7 @@ struct CImageGroup: Identifiable {
     }
 }
 
-struct CLayer: Identifiable {
+struct CLayer: Identifiable, Equatable {
     let index: Int
     let size: Int64
     let command: String
@@ -179,30 +179,31 @@ struct CDFRow: Identifiable {
 // MARK: Detection
 
 enum ContainerProbe {
-    static func detect() -> [ContainerEngine] {
-        var engines: [ContainerEngine] = []
-        // Podman: a machine must be running for the CLI to connect.
-        if let podman = VMProbe.locate("podman"), podmanReachable(podman) {
-            engines.append(ContainerEngine(kind: .podman, executable: podman))
+    /// The engines that answer right now. One that is installed but not started
+    /// is left out without a word — that is how most of them spend the day.
+    static func detect(podman: String? = VMProbe.locate("podman"),
+                       docker: String? = VMProbe.locate("docker")) async -> Found<ContainerEngine> {
+        async let podmans = VMProbe.look(podman) { executable -> [ContainerEngine] in
+            // A machine must be running for the CLI to connect.
+            try await VMProbe.podmanMachines(executable).contains(where: \.running)
+                ? [ContainerEngine(kind: .podman, executable: executable)] : []
         }
         // Docker (Desktop / colima-docker): reachable only when the daemon is up.
-        if let docker = VMProbe.locate("docker"), dockerReachable(docker) {
-            engines.append(ContainerEngine(kind: .docker, executable: docker))
+        async let dockers = VMProbe.look(docker) { executable -> [ContainerEngine] in
+            try await dockerAnswers(executable) ? [ContainerEngine(kind: .docker, executable: executable)] : []
         }
-        return engines
+        let (first, second) = await (podmans, dockers)
+        return Found(items: first.items + second.items, problems: first.problems + second.problems)
     }
 
-    private static func podmanReachable(_ executable: String) -> Bool {
-        guard let json = VMProbe.capture(executable, ["machine", "list", "--format", "json"]),
-              let data = json.data(using: .utf8),
-              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return false }
-        return arr.contains { ($0["Running"] as? Bool) ?? false }
-    }
-
-    private static func dockerReachable(_ executable: String) -> Bool {
-        // `docker info` only prints a server version when the daemon answers.
-        guard let out = VMProbe.capture(executable, ["info", "--format", "{{.ServerVersion}}"], timeout: 8) else { return false }
-        return !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    /// `docker info` only prints a server version when the daemon answers.
+    private static func dockerAnswers(_ executable: String) async throws -> Bool {
+        do {
+            let version = try await VMProbe.ask(executable, ["info", "--format", "{{.ServerVersion}}"], timeout: 8)
+            return !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        } catch let failure as ToolFailure where !failure.timedOut {
+            return false
+        }
     }
 }
 
@@ -222,28 +223,61 @@ enum ContainerQueries {
         var volumes: [CVolume] = []
         /// Podman only, and only when the image file can be located.
         var machineDisk: CMachineDisk?
+        /// What the engine would not say while it answered the rest.
+        var problems: [String] = []
     }
 
-    static func fetchAll(_ engine: ContainerEngine) -> Snapshot {
-        var snapshot = Snapshot(df: df(engine))
+    /// Working out sizes takes the engine a while when it holds a lot.
+    private static let sizing: TimeInterval = 60
+
+    /// Everything the screen shows. `step` is told what is being asked, before it
+    /// is asked.
+    ///
+    /// Throws when the engine cannot say what it holds, and at the first question
+    /// left unanswered at its deadline: a wedged engine would sit out every one of
+    /// the next ones too. Anything else it refuses is noted in `problems`, and the
+    /// rest is still worth showing.
+    static func fetchAll(_ engine: ContainerEngine,
+                         step: @Sendable (String) async -> Void = { _ in }) async throws -> Snapshot {
+        await step("Adding up disk usage…")
+        var snapshot = Snapshot(df: try await df(engine))
+        func ask<T>(_ label: String, _ what: String, otherwise fallback: T, _ query: () async throws -> T) async throws -> T {
+            await step(label)
+            do {
+                return try await query()
+            } catch let failure as ToolFailure where !failure.timedOut {
+                snapshot.problems.append("\(what): \(failure.message)")
+                return fallback
+            }
+        }
         switch engine.kind {
         case .podman:
             // The verbose table is the only place the engine says what each
             // image holds alone, and what each volume weighs. It refuses
             // `--format json` alongside, hence the parsing.
-            let table = VMProbe.capture(engine.executable, ["system", "df", "-v"], timeout: 60) ?? ""
-            snapshot.images = podmanImages(jsonArray(engine, ["images", "--format", "json"]) ?? [],
+            let table = try await ask("Measuring images and volumes…", "Image and volume sizes", otherwise: "") {
+                try await VMProbe.ask(engine.executable, ["system", "df", "-v"], timeout: sizing)
+            }
+            await step("Listing images…")
+            snapshot.images = podmanImages(try await rows(engine, ["images", "--format", "json"]),
                                            unique: parseUniqueSizes(table))
-            snapshot.containers = podmanContainers(
-                jsonArray(engine, ["ps", "-a", "--size", "--format", "json"]) ?? [])
-            snapshot.volumes = podmanVolumes(jsonArray(engine, ["volume", "ls", "--format", "json"]) ?? [],
-                                             usage: parseVolumeUsage(table))
-            snapshot.machineDisk = machineDisk(engine)
+            snapshot.containers = try await ask("Listing containers…", "Containers", otherwise: []) {
+                podmanContainers(try await rows(engine, ["ps", "-a", "--size", "--format", "json"], timeout: sizing))
+            }
+            snapshot.volumes = try await ask("Listing volumes…", "Volumes", otherwise: []) {
+                podmanVolumes(try await rows(engine, ["volume", "ls", "--format", "json"]),
+                              usage: parseVolumeUsage(table))
+            }
+            snapshot.machineDisk = try await ask("Locating the machine’s disk…", "The machine’s disk", otherwise: nil) {
+                try await machineDisk(engine)
+            }
         case .docker:
             // One call for all three: `images`, `ps` and `volume ls` leave the
             // columns that matter here at "N/A".
-            let json = VMProbe.capture(
-                engine.executable, ["system", "df", "-v", "--format", "json"], timeout: 60) ?? ""
+            await step("Listing images, containers and volumes…")
+            let json = try await VMProbe.ask(
+                engine.executable, ["system", "df", "-v", "--format", "json"], timeout: sizing)
+            guard isJSONObject(json) else { throw VMProbe.unreadable(engine.executable, json) }
             let usage = parseDockerUsage(json)
             snapshot.images = usage.images
             snapshot.containers = usage.containers
@@ -259,10 +293,10 @@ enum ContainerQueries {
     /// machine root next to the per-provider directories. The file is then found
     /// by name rather than by guessing the provider and the architecture suffix.
     /// Nothing here is fatal: no path found simply means no reclaim row.
-    static func machineDisk(_ engine: ContainerEngine) -> CMachineDisk? {
-        guard engine.kind == .podman,
-              let arr = jsonArray(engine, ["machine", "inspect"]),
-              let machine = arr.first(where: { ($0["State"] as? String) == "running" }),
+    static func machineDisk(_ engine: ContainerEngine) async throws -> CMachineDisk? {
+        guard engine.kind == .podman else { return nil }
+        let machines = try await rows(engine, ["machine", "inspect"])
+        guard let machine = machines.first(where: { ($0["State"] as? String) == "running" }),
               let name = machine["Name"] as? String,
               let ssh = machine["SSHConfig"] as? [String: Any],
               let identity = ssh["IdentityPath"] as? String
@@ -292,8 +326,8 @@ enum ContainerQueries {
         return nil
     }
 
-    static func df(_ engine: ContainerEngine) -> [CDFRow] {
-        dfRows(jsonArray(engine, ["system", "df", "--format", "json"]) ?? [])
+    static func df(_ engine: ContainerEngine) async throws -> [CDFRow] {
+        dfRows(try await rows(engine, ["system", "df", "--format", "json"], timeout: sizing))
     }
 
     /// Raw byte counts where the engine gives them (Podman), the printed figure
@@ -503,11 +537,11 @@ enum ContainerQueries {
     }
 
     /// An image's layers (size + the build command that created it), bottom→top.
-    static func history(_ engine: ContainerEngine, imageID: String) -> [CLayer] {
+    static func history(_ engine: ContainerEngine, imageID: String) async throws -> [CLayer] {
         // Docker cuts the commands and rounds the sizes unless told not to.
         let exact = engine.kind == .docker ? ["--no-trunc", "--human=false"] : []
-        guard let arr = jsonArray(engine, ["history"] + exact + [imageID, "--format", "json"]) else { return [] }
-        return arr.reversed().enumerated().map { idx, m in
+        let layers = try await rows(engine, ["history"] + exact + [imageID, "--format", "json"])
+        return layers.reversed().enumerated().map { idx, m in
             CLayer(index: idx, size: int64(m["size"] ?? m["Size"]), command: cleanCommand(m["CreatedBy"] as? String ?? ""))
         }
     }
@@ -524,9 +558,22 @@ enum ContainerQueries {
 
     // MARK: helpers
 
-    private static func jsonArray(_ engine: ContainerEngine, _ args: [String]) -> [[String: Any]]? {
-        guard let json = VMProbe.capture(engine.executable, args) else { return nil }
+    private static func rows(_ engine: ContainerEngine, _ args: [String],
+                             timeout: TimeInterval = 20) async throws -> [[String: Any]] {
+        let json = try await VMProbe.ask(engine.executable, args, timeout: timeout)
+        guard let rows = parseRows(json) else { throw VMProbe.unreadable(engine.executable, json) }
+        return rows
+    }
+
+    /// The rows of a `--format json` answer. None is an answer (`[]`, or the
+    /// `null` Go prints for a list it never filled); nothing readable is not.
+    static func parseRows(_ json: String) -> [[String: Any]]? {
+        if ["[]", "null"].contains(json.trimmingCharacters(in: .whitespacesAndNewlines)) { return [] }
         return parseJSONArray(json)
+    }
+
+    private static func isJSONObject(_ json: String) -> Bool {
+        (try? JSONSerialization.jsonObject(with: Data(json.utf8))) is [String: Any]
     }
 
     /// Parse `--format json` output: a JSON array, or JSONL (one object per

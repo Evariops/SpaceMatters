@@ -23,10 +23,31 @@ struct Reconciliation: Equatable {
     var unaccounted: Int64 { max(0, volumeUsed - accountedFor) }
     var scanExceedsUsed: Bool { scanned > volumeUsed }
 
-    /// Gather the breakdown (walks the Trash and shells out to `tmutil`). Blocking
-    /// — call it from a detached task (see `ReconciliationButton`). Returns `nil`
-    /// if the volume's capacity can't be read.
-    static func compute(volumeURL: URL, scannedPhysical: Int64, skippedPaths: Int64) -> Reconciliation? {
+    /// Gather the breakdown: how full the volume says it is, a walk of its Trash
+    /// and a question to `tmutil`. Cancelling ends the walk and the tool. Returns
+    /// `nil` when the volume does not say, or takes too long to: its server may be
+    /// gone.
+    static func compute(volumeURL: URL, scannedPhysical: Int64, skippedPaths: Int64) async -> Reconciliation? {
+        guard let space = await OwnThread.run("reconciliation", within: 10, { readSpace(of: volumeURL) }) ?? nil
+        else { return nil }
+        let stop = StopFlag()
+        return await withTaskCancellationHandler {
+            async let snapshots = snapshotCount(volumeURL: volumeURL)
+            let trash = await OwnThread.run("reconciliation") { trashSize(volumeURL: volumeURL, stop: stop) }
+            return Reconciliation(
+                volumeUsed: space.used,
+                scanned: scannedPhysical,
+                trash: trash,
+                purgeable: space.purgeable,
+                snapshotCount: await snapshots,
+                skippedPaths: skippedPaths
+            )
+        } onCancel: {
+            stop.raise()
+        }
+    }
+
+    private static func readSpace(of volumeURL: URL) -> (used: Int64, purgeable: Int64)? {
         let keys: Set<URLResourceKey> = [
             .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
             .volumeAvailableCapacityForImportantUsageKey,
@@ -37,22 +58,12 @@ struct Reconciliation: Equatable {
         let available = Int64(vals.volumeAvailableCapacity ?? 0)
         // NB: this key returns Int64? (the others are Int?).
         let importantAvailable: Int64 = vals.volumeAvailableCapacityForImportantUsage ?? available
-        let used = max(0, total - available)
         // Purgeable ≈ the extra room the OS could free for "important" use beyond
         // plain free space (local snapshots, caches).
-        let purgeable = max(0, importantAvailable - available)
-
-        return Reconciliation(
-            volumeUsed: used,
-            scanned: scannedPhysical,
-            trash: trashSize(volumeURL: volumeURL),
-            purgeable: purgeable,
-            snapshotCount: snapshotCount(volumeURL: volumeURL),
-            skippedPaths: skippedPaths
-        )
+        return (used: max(0, total - available), purgeable: max(0, importantAvailable - available))
     }
 
-    private static func trashSize(volumeURL: URL) -> Int64 {
+    private static func trashSize(volumeURL: URL, stop: StopFlag) -> Int64 {
         var total: Int64 = 0
         // `~/.Trash` lives on the home volume: attribute it to the reconciled
         // volume only when that's actually where home is — an external disk
@@ -69,6 +80,7 @@ struct Reconciliation: Equatable {
                 options: [], errorHandler: { _, _ in true }
             ) else { continue }
             for case let url as URL in e {
+                if stop.isRaised { return total }
                 let v = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey])
                 total += Int64(v?.totalFileAllocatedSize ?? v?.fileAllocatedSize ?? 0)
             }
@@ -84,8 +96,8 @@ struct Reconciliation: Equatable {
         return va.isEqual(vb)
     }
 
-    private static func snapshotCount(volumeURL: URL) -> Int {
-        let r = ProcessRunner.runSync("/usr/bin/tmutil", ["listlocalsnapshots", volumeURL.path], timeout: 8)
+    private static func snapshotCount(volumeURL: URL) async -> Int {
+        let r = await ProcessRunner.run("/usr/bin/tmutil", ["listlocalsnapshots", volumeURL.path], timeout: 8)
         guard r.ok else { return 0 }
         return r.stdoutString.split(separator: "\n").filter { $0.contains("com.apple") }.count
     }

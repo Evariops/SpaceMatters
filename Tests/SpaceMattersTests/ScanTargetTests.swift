@@ -86,6 +86,23 @@ import Foundation
         #expect(c.rootPath == "/graph")
     }
 
+    /// The usual place is only a guess: scanning it would show a full machine as an
+    /// empty one.
+    @Test func aRuntimeThatDoesNotSayWhereFailsTheScan() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("mds-vm-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let tool = folder.appendingPathComponent("podman")
+        try "#!/bin/sh\necho 'cannot connect' >&2\nexit 125\n".write(to: tool, atomically: true, encoding: .utf8)
+        #expect(chmod(tool.path, 0o755) == 0)
+        let c = ScanController()
+        c.scanVM(machine: VMMachine(runtime: .podman, name: "m", running: true, diskBytes: 0, executable: tool.path),
+                 scope: .containers)
+        await IncrementalRefreshTests.waitUntil(timeout: 20) { c.phase != .scanning }
+        #expect(c.phase == .failed)
+        #expect(c.failureMessage?.contains("cannot connect") == true)
+    }
+
     @Test func leavingAVMScanBeforeItStartsIsFinal() async throws {
         let vm = try slowRuntime(seconds: 0.5)
         defer { try? FileManager.default.removeItem(at: vm.folder) }

@@ -242,6 +242,96 @@ import Testing
         #expect(FileManager.default.fileExists(atPath: outside.appendingPathComponent("keep.bin").path))
     }
 
+    // MARK: Volumes
+
+    /// A share, a VM's disk or another machine's files, mounted inside the home:
+    /// the path looks local, and what is removed there is gone for whoever owns
+    /// it. Nothing on it is offered, and nothing on it is deleted even when a
+    /// list says so.
+    @Test func whatIsMountedInTheHomeIsNeitherOfferedNorDeleted() throws {
+        let root = try Self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for project in ["Here/app", "Mounted/app"] {
+            try Self.makeFile(root, "\(project)/package.json")
+            try Self.makeFile(root, "\(project)/node_modules/pkg/index.js")
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date().addingTimeInterval(-200 * 86_400)],
+                ofItemAtPath: root.appendingPathComponent("\(project)/node_modules").path)
+        }
+        let mount = root.appendingPathComponent("Mounted").path
+        // A test cannot mount a disk: it says which folders are on another one.
+        let volume: CleanupEngine.VolumeOf = { path, st in
+            path == mount || path.hasPrefix(mount + "/") ? st.st_dev &+ 1 : st.st_dev
+        }
+        let here = root.appendingPathComponent("Here/app/node_modules").path
+        let there = mount + "/app/node_modules"
+
+        #expect(CleanupDiscovery.walkForArtifacts(home: root.path, volume: volume).map(\.path) == [here])
+        guard case .protected = CleanupDiscovery.classify(there, home: root.path, volume: volume)
+        else { Issue.record("another volume's node_modules must not be offered"); return }
+        #expect(CleanupEngine.detect([CleanupDiscovery.coldNodeModules([there])],
+                                     allowedRoot: root.path, volume: volume).isEmpty)
+
+        // Even listed — the disk came along after the walk — it stays.
+        var kept: [String] = []
+        let result = CleanupEngine.clean(CleanupDiscovery.coldNodeModules([there, here]),
+                                         allowedRoot: root.path, volume: volume, kept: { path, _ in kept.append(path) })
+        #expect(result == CleanupEngine.CleanResult(removed: 1, failed: 0, refused: 1))
+        #expect(kept == [there])
+        #expect(FileManager.default.fileExists(atPath: there + "/pkg/index.js"))
+        #expect(!FileManager.default.fileExists(atPath: here))
+    }
+
+    /// The same, one level further in: a folder of ours with a volume mounted
+    /// somewhere inside it is not removed, nor is the child of a cache that has one.
+    @Test func whatHoldsAMountIsNotRemoved() throws {
+        let root = try Self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeFile(root, "App/App.csproj")
+        try Self.makeFile(root, "App/bin/Debug/mnt/theirs.bin")
+        try Self.makeFile(root, "cache/a/deep/mnt/theirs.bin")
+        try Self.makeFile(root, "cache/b.bin")
+        let real = try #require(TemporaryFiles.realPath(root.path))
+        let mounts = ["/", real + "/App/bin/Debug/mnt", real + "/cache/a/deep/mnt"]
+
+        let output = CleanupEngine.clean(CleanupDiscovery.dotnetArtifacts([root.path + "/App/bin"]),
+                                         allowedRoot: root.path, mounts: mounts)
+        #expect(output == CleanupEngine.CleanResult(removed: 0, failed: 0, refused: 1))
+        #expect(FileManager.default.fileExists(atPath: root.path + "/App/bin/Debug/mnt/theirs.bin"))
+
+        let cache = Cleanable(id: "c", name: "Cache", category: "t", icon: "x", note: "n", paths: [root.path + "/cache"])
+        #expect(CleanupEngine.clean(cache, allowedRoot: root.path, mounts: mounts)
+                == CleanupEngine.CleanResult(removed: 1, failed: 0, refused: 1))
+        #expect(FileManager.default.fileExists(atPath: root.path + "/cache/a/deep/mnt/theirs.bin"))
+        // A mount table that cannot be read vouches for nothing.
+        #expect(CleanupEngine.clean(cache, allowedRoot: root.path, mounts: nil)
+                == CleanupEngine.CleanResult(removed: 0, failed: 0, refused: 1))
+
+        try Self.makeFile(root, "leftover/mnt/theirs.bin")
+        let leftover = TemporaryFiles.row([real + "/leftover"], locationLabel: "1 entry")
+        let later = Date().addingTimeInterval(30 * 86_400)
+        #expect(CleanupEngine.cleanTemporary(leftover, roots: [real], now: later, mounts: [real + "/leftover/mnt"])
+                == CleanupEngine.CleanResult(removed: 0, failed: 0, refused: 1))
+        #expect(FileManager.default.fileExists(atPath: root.path + "/leftover/mnt/theirs.bin"))
+    }
+
+    /// Nobody waits for the search any more: it stops at the next folder. A walk
+    /// of the temporary folders cut short vouches for nothing at all.
+    @Test func aSearchCanBeCalledOff() throws {
+        let root = try Self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.makeFile(root, "App/App.csproj")
+        try Self.makeFile(root, "App/bin/App.dll")
+        try Self.makeFile(root, "leftover/old.bin")
+        let later = Date().addingTimeInterval(30 * 86_400)
+        #expect(TemporaryFiles.candidates(roots: [root.path], now: later).count == 2)
+
+        let stop = StopFlag()
+        stop.raise()
+        #expect(CleanupDiscovery.walkForArtifacts(home: root.path, stop: stop).isEmpty)
+        #expect(TemporaryFiles.candidates(roots: [root.path], now: later, stop: stop).isEmpty)
+    }
+
     // MARK: Workspace storage
 
     /// The finding this target exists to correct. Emptying `workspaceStorage`

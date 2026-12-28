@@ -140,7 +140,7 @@ enum ClaudeIntegration {
         case failed(String)
     }
 
-    /// Blocking: call it off the main actor. The last two parameters exist for
+    /// Blocking: call it on a thread of its own (`AssistantSetup`). The last two parameters exist for
     /// tests, which must touch neither the user's config nor their Trash.
     static func apply(
         _ plan: Plan,

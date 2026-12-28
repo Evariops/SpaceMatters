@@ -127,6 +127,7 @@ struct SpaceMattersApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(app: app)
+                .onAppear { appDelegate.app = app }
         }
         .windowToolbarStyle(.unifiedCompact)
         .commands {
@@ -146,12 +147,26 @@ struct SpaceMattersApp: App {
                        : "Clear LLM Verdicts") { app.filesystem.clearVerdicts() }
                     .disabled(app.filesystem.verdictCount == 0)
             }
+            CommandGroup(before: .toolbar) {
+                // Never greyed out, like the sizes below: both check for
+                // themselves whether there is anything to do.
+                Button(app.refreshTitle) { app.refresh() }
+                    .keyboardShortcut("r", modifiers: .command)
+                Button("Home") { app.goHome() }
+                    .keyboardShortcut("h", modifiers: [.command, .shift])
+                Divider()
+            }
             InterfaceScaleCommands()
         }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// Set by the window: quitting asks it what is still being deleted.
+    weak var app: AppModel?
+    /// The question is on screen, or was answered and the removal is winding up.
+    private var isQuitting = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -172,7 +187,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MCPBridge.shared.stop()
     }
 
+    /// Closing the last window quits, so it goes through the question below too.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    /// A removal runs in this process: quitting cuts it off where it stands, and
+    /// leaves a vendor's cleaner without anyone to report to. Ask first, whatever
+    /// screen it was started from.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let app, let underWay = app.deletionUnderWay else { return .terminateNow }
+        guard !isQuitting else { return .terminateCancel }
+        isQuitting = true
+
+        let question = NSAlert()
+        question.alertStyle = .warning
+        question.messageText = "Quit while something is being deleted?"
+        question.informativeText = underWay + " Quitting stops it there: what is already gone stays gone, "
+            + "and the rest stays in place."
+        question.addButton(withTitle: "Keep Going") // the first one answers Return
+        question.addButton(withTitle: "Stop and Quit").hasDestructiveAction = true
+        guard question.runModal() == .alertSecondButtonReturn else {
+            isQuitting = false
+            bringWindowBack(sender)
+            return .terminateCancel
+        }
+        // It may have ended while the question was on screen.
+        guard app.deletionUnderWay != nil else { return .terminateNow }
+        Task { @MainActor in
+            await app.windUp()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    /// When it was closing the window that asked, the window is gone by now, and
+    /// what goes on would have nothing to show itself in. Opening the app again
+    /// brings one back, as a click in the Dock does.
+    private func bringWindowBack(_ application: NSApplication) {
+        guard !application.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) else { return }
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL,
+                                           configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
     }
 }

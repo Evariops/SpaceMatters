@@ -23,6 +23,12 @@ struct ContentView: View {
                 Divider().overlay(theme.separator)
             }
 
+            // On its own screen it has a line there, with a Stop button.
+            if app.route == .splash, let underWay = app.deletionUnderWay {
+                UnderWayBanner(message: underWay)
+                Divider().overlay(theme.separator)
+            }
+
             switch app.route {
             case .splash:
                 EmptyState(app: app, isDark: $isDark)
@@ -62,6 +68,26 @@ struct ContentView: View {
     }
 }
 
+/// Something is still being deleted while the user is back on the home screen.
+private struct UnderWayBanner: View {
+    let message: String
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            Text(message)
+                .font(theme.font(11).monospacedDigit())
+                .foregroundStyle(theme.textPrimary)
+                .lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(theme.accent.opacity(0.10))
+    }
+}
+
 private struct FilesystemResultView: View {
     @Bindable var controller: ScanController
     let app: AppModel
@@ -79,7 +105,7 @@ private struct FilesystemResultView: View {
             }
 
             if let removal = controller.removal {
-                RemovalBanner(removal: removal, stop: controller.stopRemoval)
+                RemovalBanner(removal: removal) { controller.stopRemoval() }
             }
 
             if controller.diskChanged || controller.isRefreshing {
@@ -442,7 +468,7 @@ private struct ToolbarBar: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(theme.textPrimary)
-            .help("Back to the list of disks, VMs and clusters. Discards this analysis.")
+            .help("Back to the list of disks, VMs and clusters (⇧⌘H). Discards this analysis.")
 
             if controller.isScanning {
                 Button(action: controller.cancel) {
@@ -458,7 +484,6 @@ private struct ToolbarBar: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(theme.textPrimary)
-                .keyboardShortcut("r", modifiers: .command)
                 .help("Measure everything again from scratch (⌘R). Assistant marks are kept.")
             }
 
@@ -693,11 +718,9 @@ private struct EmptyState: View {
     @Binding var isDark: Bool
     @Environment(\.theme) private var theme
 
-    @State private var volumes: [Volume] = []
-    @State private var vms: [VMMachine] = []
-    @State private var engines: [ContainerEngine] = []
-    @State private var kubeContexts: [K8sContext] = []
     @State private var showingRemote = false
+
+    private var sources: SourceList { app.sources }
 
     /// Cards widen with the text and never narrow with it: their margins don't
     /// shrink, and would take the room from the figures.
@@ -726,57 +749,22 @@ private struct EmptyState: View {
                 }
                 .padding(.top, 40)
 
-                if volumes.isEmpty {
-                    ProgressView().controlSize(.small)
-                } else {
-                    LazyVGrid(columns: diskColumns, spacing: 14) {
-                        ForEach(volumes) { volume in
-                            VolumeCard(volume: volume, theme: theme) { app.scan(volumes: [volume]) }
-                        }
-                        // Spacer cells so the cleanup card lands in the right column.
-                        let pad = (2 - volumes.count % 3 + 3) % 3
-                        ForEach(0..<pad, id: \.self) { _ in Color.clear }
-                        CleanupCard(theme: theme) { app.analyzeCleanup() }
-                    }
-                    .frame(maxWidth: cardWidth(780))
-                }
+                disks
 
-                if !vms.isEmpty {
-                    section("Virtual machines") {
-                        LazyVGrid(columns: columns, spacing: 14) {
-                            ForEach(vms) { vm in
-                                VMCard(machine: vm, scope: .full, theme: theme) { app.scanVMFilesystem(vm) }
-                                VMCard(machine: vm, scope: .containers, theme: theme) { app.scanVMContainers(vm) }
-                            }
-                        }
-                    }
-                }
-
-                if !engines.isEmpty {
-                    section("Containers") {
-                        LazyVGrid(columns: columns, spacing: 14) {
-                            ForEach(engines) { engine in
-                                ContainerEngineCard(engine: engine, theme: theme) { app.analyzeContainers(engine) }
-                            }
-                        }
-                    }
-                }
-
-                if !kubeContexts.isEmpty {
-                    section("Kubernetes") {
-                        LazyVGrid(columns: columns, spacing: 14) {
-                            ForEach(kubeContexts) { ctx in
-                                KubeContextCard(context: ctx, theme: theme) { app.analyzeKubernetes(context: ctx.name) }
-                            }
-                        }
-                    }
-                }
-
+                // Always there, so it stays above what is still being looked for:
+                // a card must not move while the pointer is on its way to it.
                 section("Remote") {
                     LazyVGrid(columns: columns, spacing: 14) {
                         RemoteCard(theme: theme) { showingRemote = true }
                     }
                 }
+
+                // In the order they were found, for the same reason.
+                ForEach(sources.found.filter { $0 != .volumes }, id: \.self) { kind in
+                    cards(for: kind)
+                }
+
+                searchStatus
 
                 Color.clear.frame(height: theme.scaled(24))
             }
@@ -793,23 +781,117 @@ private struct EmptyState: View {
             .environment(\.theme, theme)
         }
         .overlay(alignment: .topTrailing) {
-            Button { isDark.toggle() } label: {
-                Image(systemName: isDark ? "sun.max.fill" : "moon.fill")
-                    .font(theme.font(14))
+            HStack(spacing: 14) {
+                Button(action: sources.refresh) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(theme.font(14))
+                }
+                .disabled(sources.isSearching)
+                .help("Look again for disks, virtual machines, containers and clusters (⌘R)")
+                .accessibilityLabel("Refresh")
+
+                Button { isDark.toggle() } label: {
+                    Image(systemName: isDark ? "sun.max.fill" : "moon.fill")
+                        .font(theme.font(14))
+                }
+                .help("Toggle theme")
+                .accessibilityLabel(isDark ? "Switch to light theme" : "Switch to dark theme")
             }
             .buttonStyle(.plain)
             .foregroundStyle(theme.textSecondary)
             .padding(18)
-            .help("Toggle theme")
-            .accessibilityLabel(isDark ? "Switch to light theme" : "Switch to dark theme")
         }
-        .onAppear(perform: reload)
-        .task {
-            // Detection shells out to podman/colima — keep it off the main thread.
-            vms = await Task.detached(priority: .userInitiated) { VMProbe.detect() }.value
-            engines = await Task.detached(priority: .userInitiated) { ContainerProbe.detect() }.value
-            kubeContexts = await Task.detached(priority: .userInitiated) { K8sProbe.contexts() }.value
+        // What was found last time is on screen already; this only brings it up to
+        // date.
+        .onAppear { sources.refresh() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+            disksChanged()
         }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
+            disksChanged()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didRenameVolumeNotification)) { _ in
+            disksChanged()
+        }
+    }
+
+    private func disksChanged() {
+        VolumeIcon.forget()
+        sources.refreshVolumes()
+    }
+
+    private var disks: some View {
+        LazyVGrid(columns: diskColumns, spacing: 14) {
+            ForEach(sources.volumes) { volume in
+                VolumeCard(volume: volume, theme: theme) { app.scan(volumes: [volume]) }
+            }
+            if sources.volumes.isEmpty {
+                ProgressView().controlSize(.small)
+                    .opacity(sources.isSearching ? 1 : 0)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: splashCardHeight(theme))
+            }
+            // Spacer cells so the cleanup card lands in the right column.
+            let pad = (2 - max(1, sources.volumes.count) % 3 + 3) % 3
+            ForEach(0..<pad, id: \.self) { _ in Color.clear }
+            CleanupCard(theme: theme) { app.analyzeCleanup() }
+        }
+        .frame(maxWidth: cardWidth(780))
+    }
+
+    @ViewBuilder
+    private func cards(for kind: SourceList.Kind) -> some View {
+        switch kind {
+        case .volumes: // in a row of their own, at the top
+            EmptyView()
+        case .machines:
+            section("Virtual machines") {
+                LazyVGrid(columns: columns, spacing: 14) {
+                    ForEach(sources.machines) { vm in
+                        VMCard(machine: vm, scope: .full, theme: theme) { app.scanVMFilesystem(vm) }
+                        VMCard(machine: vm, scope: .containers, theme: theme) { app.scanVMContainers(vm) }
+                    }
+                }
+            }
+        case .engines:
+            section("Containers") {
+                LazyVGrid(columns: columns, spacing: 14) {
+                    ForEach(sources.engines) { engine in
+                        ContainerEngineCard(engine: engine, theme: theme) { app.analyzeContainers(engine) }
+                    }
+                }
+            }
+        case .contexts:
+            section("Kubernetes") {
+                LazyVGrid(columns: columns, spacing: 14) {
+                    ForEach(sources.contexts) { context in
+                        KubeContextCard(context: context, theme: theme) { app.analyzeKubernetes(context: context.name) }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What is still being looked for, and what did not answer: a missing card
+    /// must not read as "you have none".
+    private var searchStatus: some View {
+        VStack(spacing: 6) {
+            if sources.isSearching {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Looking for \(sources.searchedFor)…")
+                }
+            }
+            ForEach(sources.problems, id: \.self) { problem in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(theme.warning)
+                    Text(problem).textSelection(.enabled)
+                }
+            }
+        }
+        .font(theme.font(11))
+        .foregroundStyle(theme.textSecondary)
+        .frame(maxWidth: cardWidth(780), minHeight: theme.scaled(20))
     }
 
     @ViewBuilder
@@ -823,10 +905,6 @@ private struct EmptyState: View {
         }
         .frame(maxWidth: cardWidth(780))
     }
-
-    private func reload() {
-        volumes = Volume.mounted()
-    }
 }
 
 private struct VolumeCard: View {
@@ -834,11 +912,13 @@ private struct VolumeCard: View {
     let theme: Theme
     let action: () -> Void
     @State private var hovering = false
+    @State private var icon: NSImage?
 
     var body: some View {
         Button(action: action) { label }
             .buttonStyle(RowButtonStyle())
             .onHover { hovering = $0 }
+            .task(id: volume) { icon = await VolumeIcon.load(volume.url) }
             .accessibilityLabel("\(volume.name), \(volume.kindLabel)")
             .accessibilityValue("\(percent)% full, \(Format.bytes(volume.used)) used of \(Format.bytes(volume.total))")
             .accessibilityHint("Analyze disk usage")
@@ -847,10 +927,18 @@ private struct VolumeCard: View {
     private var label: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
-                Image(nsImage: volume.icon)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: theme.scaled(32), height: theme.scaled(32))
+                Group {
+                    if let icon = icon ?? VolumeIcon.cached(volume.url) {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .interpolation(.high)
+                    } else {
+                        Image(systemName: volume.isInternal ? "internaldrive" : "externaldrive")
+                            .font(theme.font(22))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                }
+                .frame(width: theme.scaled(32), height: theme.scaled(32))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(volume.name)
                         .font(theme.font(13, .semibold))
@@ -1023,7 +1111,12 @@ private struct RemoteScanSheet: View {
     @State private var identity = ""
     @State private var useSudo = false
 
-    private var canScan: Bool { !host.trimmingCharacters(in: .whitespaces).isEmpty && !path.isEmpty }
+    private var portText: String { port.trimmingCharacters(in: .whitespaces) }
+    /// A port that is not one used to be dropped, and the default tried instead.
+    private var isPortValid: Bool { portText.isEmpty || Int(portText).map { (1...65_535).contains($0) } == true }
+    private var canScan: Bool {
+        !host.trimmingCharacters(in: .whitespaces).isEmpty && !path.isEmpty && isPortValid
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1036,6 +1129,14 @@ private struct RemoteScanSheet: View {
                 field("User", NSUserName(), text: $user)
                 field("Path", "/", text: $path)
                 field("Port", "22 (optional)", text: $port)
+                if !isPortValid {
+                    GridRow {
+                        Text("").gridCellColumns(1)
+                        Text("A port is a number from 1 to 65535.")
+                            .font(theme.font(10))
+                            .foregroundStyle(theme.warning)
+                    }
+                }
                 field("Identity file", "~/.ssh/id_ed25519 (optional)", text: $identity)
                 GridRow {
                     Text("").gridCellColumns(1)
@@ -1058,7 +1159,7 @@ private struct RemoteScanSheet: View {
                     scan(SSHTarget(
                         user: user.trimmingCharacters(in: .whitespaces),
                         host: host.trimmingCharacters(in: .whitespaces),
-                        port: Int(port.trimmingCharacters(in: .whitespaces)),
+                        port: Int(portText),
                         path: path.isEmpty ? "/" : path,
                         identityFile: identity.isEmpty ? nil : (identity as NSString).expandingTildeInPath,
                         useSudo: useSudo))

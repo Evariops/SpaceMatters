@@ -77,15 +77,15 @@ On top of that, the terminal adds its own:
 
 ### 2.5 The screens
 
-**Home** — mounted volumes with their usage bar, the home folder, any path you type, Low-Hanging Fruits, Podman/Colima machines (whole VM or just container storage), the container engine, every `kubectl` context. The same list the window's splash offers, gathered by a job because every probe shells out.
+**Home** — mounted volumes with their usage bar, the home folder, any path you type, Low-Hanging Fruits, Podman/Colima machines (whole VM or just container storage), the container engine, every `kubectl` context. The same list the window's splash offers, gathered by a job because every probe shells out. The probes run side by side, and one that does not answer is named under the list rather than missing from it.
 
 **Browser** — the outline, plus what phase 0 did not have: files listed one by one (`ScanController.filesIn`, capped per folder, the remainder kept as one aggregate row so the bytes are never lost), four rankings (`s`: size, name, files, written), the file-type panel (`t`), re-read one folder (`r`) through SPEC-02 invalidation, rescan everything (`R`), copy the briefing (`c`), reveal/open in Finder (`o`/`e`).
 
 **Results** (`/`, `T`, `A`) — `TreeQuery.find`, `.top` and `.aged`: the MCP tools' questions, answered without an assistant. A bare word becomes `*word*`; nested matches are not double-counted. `⏎` walks the browser to a hit, `d` deletes it through the same confirmation.
 
-**Low-Hanging Fruits** — the catalog sized one target at a time, blocked rows explained in place ("Slack is running — quit it first", "needs the Go toolchain"), native cleaners named, and the freed bytes measured rather than assumed.
+**Low-Hanging Fruits** — the catalog sized one target at a time, blocked rows explained in place ("Slack is running — quit it first", "needs the Go toolchain"), native cleaners named, and the freed bytes measured rather than assumed. What is ticked can be emptied as soon as it is measured, while the searches go on. A running pass names its target and rank ("Homebrew — 3 of 7"), `s` stops it, and what each target left behind is listed with the reason.
 
-**Kubernetes / containers** — one read-only table shape: PVCs by capacity against live usage, images, volumes and containers by size. Columns drop by priority as the terminal narrows, as the browser's do.
+**Kubernetes / containers** — one read-only table shape: PVCs by capacity against live usage, images, volumes and containers by size. An engine or a cluster that fails says why, in its own words, instead of showing an empty table. Columns drop by priority as the terminal narrows, as the browser's do.
 
 ### 2.6 What a row says
 
@@ -134,7 +134,7 @@ Raw mode turns off signal generation, so Ctrl-C and Ctrl-D arrive as keys and qu
 | `d` / `fn⌫` · `D` | move to the Trash · delete permanently (asks with `y`) |
 | `r` · `R` | re-read this folder · rescan everything |
 | `c` · `o` · `e` | copy a briefing · reveal in Finder · open |
-| `space` · `a` · `⏎` (cleanup) | pick a target · pick every regenerable one · empty them |
+| `space` · `a` · `⏎` · `s` (cleanup) | pick a target · pick every regenerable one · empty them · stop a running pass |
 | `m` · `?` · `q` · Ctrl-C | action menu · keys · back · quit |
 | Ctrl-Z, then `fg` | suspends with the terminal cooked, resumes repainted (from a shell with job control) |
 

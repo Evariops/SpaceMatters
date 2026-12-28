@@ -39,11 +39,10 @@ private struct AssistantPanel: View {
     let app: AppModel
     @Environment(\.theme) private var theme
 
-    @State private var status: Status = .checking
-    @State private var plan: ClaudeIntegration.Plan?
-    @State private var busy = false
-    @State private var message: String?
     @State private var copied = false
+
+    private var setup: AssistantSetup { app.assistant }
+    private var plan: ClaudeIntegration.Plan? { setup.plan }
 
     /// Names the server so the session reaches for it instead of shelling out to
     /// `du`, and asks for the map marks so the conclusions land somewhere the
@@ -51,14 +50,6 @@ private struct AssistantPanel: View {
     private static let starterPrompt =
         "What's taking up space on my disk? Use the spacematters MCP server, "
         + "and mark what you find on the map as you go."
-
-    private enum Status {
-        case checking
-        /// Skill installed and the server registered. `skillOutdated` still
-        /// matters here: the wiring is right, the guidance behind it is not.
-        case ready(skillOutdated: Bool)
-        case notSetUp(cliFound: Bool)
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -70,10 +61,11 @@ private struct AssistantPanel: View {
             Divider().overlay(theme.separator)
             integrationRow
 
-            if let message {
+            if let message = setup.message {
                 Text(message)
                     .font(theme.font(11))
                     .foregroundStyle(theme.textSecondary)
+                    .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -87,7 +79,8 @@ private struct AssistantPanel: View {
         .lineLimit(nil)
         .multilineTextAlignment(.leading)
         .background(theme.panelBackground)
-        .task { await refresh() }
+        .task { await setup.check() }
+        .onDisappear { setup.panelClosed() }
     }
 
     // MARK: Clipboard — works with any assistant, needs no setup at all
@@ -112,7 +105,7 @@ private struct AssistantPanel: View {
 
     @ViewBuilder
     private var integrationRow: some View {
-        switch status {
+        switch setup.status {
         case .checking:
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
@@ -144,13 +137,13 @@ private struct AssistantPanel: View {
                     if let plan { writtenPaths(plan, registers: false) }
                     HStack(spacing: 8) {
                         Button {
-                            Task { await install() }
+                            Task { await setup.install() }
                         } label: {
                             Text(plan?.skillIsForeign == true ? "Replace skill" : "Update skill")
                                 .font(theme.font(13))
                         }
-                        .disabled(busy || plan == nil)
-                        if busy { ProgressView().controlSize(.small) }
+                        .disabled(setup.isBusy || plan == nil)
+                        if setup.isBusy { ProgressView().controlSize(.small) }
                     }
                 }
 
@@ -183,7 +176,7 @@ private struct AssistantPanel: View {
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(Self.starterPrompt, forType: .string)
-                    message = "Prompt copied. Keep this window open — the session will read "
+                    setup.message = "Prompt copied. Keep this window open — the session will read "
                         + "this scan and can mark folders on the map."
                 } label: {
                     Label("Copy prompt", systemImage: "text.badge.checkmark")
@@ -206,21 +199,21 @@ private struct AssistantPanel: View {
 
                 HStack(spacing: 8) {
                     Button {
-                        Task { await install() }
+                        Task { await setup.install() }
                     } label: {
                         Text(cliFound ? "Set up" : "Install skill").font(theme.font(13))
                     }
-                    .disabled(busy || plan == nil)
+                    .disabled(setup.isBusy || plan == nil)
                     Button {
                         guard let plan else { return }
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(plan.registerCommand, forType: .string)
-                        message = "Command copied — run it in a terminal, then start a new session."
+                        setup.message = "Command copied — run it in a terminal, then start a new session."
                     } label: {
                         Text("Copy command").font(theme.font(13))
                     }
                     .disabled(plan == nil)
-                    if busy { ProgressView().controlSize(.small) }
+                    if setup.isBusy { ProgressView().controlSize(.small) }
                 }
             }
         }
@@ -240,41 +233,5 @@ private struct AssistantPanel: View {
         .lineLimit(3)
         .truncationMode(.middle)
         .fixedSize(horizontal: false, vertical: true)
-    }
-
-    // MARK: Status
-
-    private func refresh() async {
-        let plan = ClaudeIntegration.plan()
-        self.plan = plan
-        // Off the main actor: ~/.claude.json carries session history and can run
-        // to megabytes, and this happens every time the popover opens.
-        let registered = await Task.detached(priority: .userInitiated) {
-            ClaudeIntegration.isRegistered()
-        }.value
-        status = (registered && plan.skillAlreadyInstalled)
-            ? .ready(skillOutdated: plan.skillOutdated)
-            : .notSetUp(cliFound: plan.cliPath != nil)
-    }
-
-    private func install() async {
-        guard let plan else { return }
-        busy = true
-        defer { busy = false }
-        // Off the main actor: this waits for the `claude` CLI.
-        let outcome = await Task.detached(priority: .userInitiated) { ClaudeIntegration.apply(plan) }.value
-        switch outcome {
-        case .done(.added):
-            message = "Registered. A session that is already open won't see it — start a new one, "
-                + "or run /mcp there and reconnect."
-        case .done(.alreadyThere):
-            message = "Skill up to date. A session that is already open keeps the copy it started "
-                + "with — start a new one."
-        case .done(.leftToUser):
-            message = "Skill installed. Copy the command above and run it to register the server."
-        case .failed(let text):
-            message = text
-        }
-        await refresh()
     }
 }

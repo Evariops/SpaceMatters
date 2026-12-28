@@ -49,10 +49,13 @@ enum CleanupDiscovery {
     /// what the search found, or marked "none found".
     struct Pass: Sendable {
         /// Stand-ins, in the order the real rows should take. Cheap to build —
-        /// at most a few `stat`s per target — because they are built on the
-        /// main actor at every load. Since a stand-in never goes away, one is
-        /// only put up where its target is plausible.
+        /// at most a few `stat`s per target — because the list waits for them.
+        /// Since a stand-in never goes away, one is only put up where its target
+        /// is plausible.
         let placeholders: [Cleanable]
+        /// Raised when nobody waits for the search any more; it then returns at
+        /// the next folder, with whatever it has.
+        var stop = StopFlag()
         let run: @Sendable () -> [Cleanable]
     }
 
@@ -71,10 +74,12 @@ enum CleanupDiscovery {
             (dotnetArtifacts([]), [".nuget", ".dotnet"]),
             (cargoArtifacts([]), [".cargo", ".rustup"]),
         ]
+        let stop = StopFlag()
         var out = [
             Pass(placeholders: ecosystems.filter { installed($0.traces) }
                     .map { $0.row.placeholder("searching ~…") },
-                 run: { projectArtifacts(home: home) }),
+                 stop: stop,
+                 run: { projectArtifacts(home: home, stop: stop) }),
             // One stand-in per editor actually installed, browsers likewise:
             // those roots are fixed, so a `stat` says whether a row can exist.
             Pass(placeholders: workspaceStorageHosts
@@ -89,7 +94,8 @@ enum CleanupDiscovery {
         if !temporaryRoots.isEmpty {
             out.append(Pass(
                 placeholders: [TemporaryFiles.row([], locationLabel: "searching…")],
-                run: { TemporaryFiles.discover(roots: temporaryRoots).map { [$0] } ?? [] }))
+                stop: stop,
+                run: { TemporaryFiles.discover(roots: temporaryRoots, stop: stop).map { [$0] } ?? [] }))
         }
         return out
     }
@@ -161,8 +167,8 @@ enum CleanupDiscovery {
     /// 28% of `bin`+`obj`. Removing the directory is both the more complete
     /// answer and the faster one — the opposite of the `go clean -modcache`
     /// case, where the vendor tool is the only thing that works at all.
-    static func projectArtifacts(home: String = NSHomeDirectory()) -> [Cleanable] {
-        let found = walkForArtifacts(home: home)
+    static func projectArtifacts(home: String = NSHomeDirectory(), stop: StopFlag = StopFlag()) -> [Cleanable] {
+        let found = walkForArtifacts(home: home, stop: stop)
         guard !found.isEmpty else { return [] }
 
         let dotnet = found.filter { ["bin", "obj"].contains($0.rule.directory) }.map(\.path)
@@ -217,12 +223,32 @@ enum CleanupDiscovery {
     /// `FileManager.enumerator`: a matched directory must not be descended into
     /// (its own children are more build output, not more candidates), and
     /// pruning `node_modules` is what keeps this to seconds rather than minutes.
-    static func walkForArtifacts(home: String, maxDepth: Int = maxDepth) -> [ArtifactHit] {
+    ///
+    /// It stays on the volume the home is on. What is mounted inside it — a share,
+    /// a VM's own disk, somebody else's machine — is not this Mac's to tidy, and
+    /// what is removed there is gone for whoever it belongs to. Nor does it list a
+    /// folder whose content is only in iCloud: that would download it.
+    static func walkForArtifacts(home: String, maxDepth: Int = maxDepth,
+                                 volume: CleanupEngine.VolumeOf = CleanupEngine.volumeOnDisk,
+                                 stop: StopFlag = StopFlag()) -> [ArtifactHit] {
+        DatalessPolicy.withoutDownloading {
+            walk(home: home, maxDepth: maxDepth, volume: volume, stop: stop)
+        }
+    }
+
+    private static func walk(home: String, maxDepth: Int, volume: CleanupEngine.VolumeOf,
+                             stop: StopFlag) -> [ArtifactHit] {
+        var homeStat = stat()
+        guard stat(home, &homeStat) == 0 else { return [] }
+        let homeVolume = volume(home, homeStat)
+        // Known by name, a mount point needs not even be looked at — which, on a
+        // share whose server is gone, would wait for it.
+        let mounted = Set(CleanupEngine.mountPoints() ?? [])
         var hits: [ArtifactHit] = []
         var queue: [(path: String, depth: Int)] = [(home, 0)]
         let rulesByName = Dictionary(uniqueKeysWithValues: artifactRules.map { ($0.directory, $0) })
 
-        while let (dir, depth) = queue.popLast() {
+        while !stop.isRaised, let (dir, depth) = queue.popLast() {
             guard depth < maxDepth else { continue }
             guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
                 continue // unreadable: not an error worth surfacing, just less coverage
@@ -236,8 +262,10 @@ enum CleanupDiscovery {
                 // walk out of caches that have their own catalog entry.
                 if entry.hasPrefix(".") { continue }
                 let child = dir + "/" + entry
+                if mounted.contains(child) { continue }
                 var st = stat()
-                guard lstat(child, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+                guard lstat(child, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR,
+                      volume(child, st) == homeVolume else { continue }
 
                 // Rules are tested before the prune list, because a name can be
                 // in both: `node_modules` is never *descended* into, but it is
@@ -529,7 +557,8 @@ enum CleanupDiscovery {
     /// `workspaceStorage` full of hash-named directories and reaches for
     /// `rm -rf`; this is where it finds out which of those are a virtualenv and
     /// which workspace still exists.
-    static func classify(_ path: String, home: String = NSHomeDirectory()) -> Classification? {
+    static func classify(_ path: String, home: String = NSHomeDirectory(),
+                         volume: CleanupEngine.VolumeOf = CleanupEngine.volumeOnDisk) -> Classification? {
         let name = (path as NSString).lastPathComponent
         let parent = (path as NSString).deletingLastPathComponent
 
@@ -553,6 +582,12 @@ enum CleanupDiscovery {
                         reason: "A dependency tree for a project installed within the last 6 "
                             + "months. It restores only from the network, so it is offered only "
                             + "once the project has gone dormant.")
+                }
+                guard CleanupEngine.isOnSameVolume(path, as: home, volume: volume) else {
+                    return .protected(
+                        reason: "It is on another volume than the home folder — a share, an external "
+                            + "disk, a VM's files. SpaceMatters does not clean there: what is removed "
+                            + "is gone for whoever that volume belongs to.")
                 }
                 if rule.directory == "node_modules" {
                     return .cleanable(

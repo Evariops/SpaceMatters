@@ -5,7 +5,12 @@ import Observation
 /// sizes them one at a time (each walk drives the scanner's whole worker pool,
 /// so rows still fill in live — in order rather than all at once), and empties
 /// the selected ones. Nothing is pre-selected — cleaning is always an explicit
-/// choice, and it is refused while sizing or another clean is in flight.
+/// choice, of rows whose size is known, and one batch at a time. It need not wait
+/// for the rest: a search can take seconds, and the Trash is measured long before.
+///
+/// Two things have a life of their own. What is on screen belongs to one `load`,
+/// and leaving ends it. A confirmed batch does not: `progress` and `outcome` are
+/// there on the way back, however the list was reloaded meanwhile.
 ///
 /// Every row the mode can show is on screen from the first frame: targets that
 /// discovery is still looking for stand in as `.searching` rows in their final
@@ -29,7 +34,7 @@ final class CleanupController {
         case blocked(String)
     }
 
-    struct Row: Identifiable {
+    struct Row: Identifiable, Sendable {
         let item: Cleanable
         /// Set when the vendor's own cleaner will run instead of file removal.
         var nativeLabel: String?
@@ -38,8 +43,50 @@ final class CleanupController {
         var id: String { item.id }
     }
 
-    private(set) var state: State = .idle
+    /// The batch being cleaned: which target, its rank, and how many there are.
+    struct Progress: Equatable, Sendable {
+        var name = ""
+        var rank = 0
+        let count: Int
+        /// The user asked to stop; the item being removed goes first.
+        var isStopping = false
+    }
+
+    /// What became of a batch, one target at a time.
+    struct Outcome: Equatable, Sendable {
+        struct Target: Identifiable, Equatable, Sendable {
+            let id: String
+            let name: String
+            var freed: Int64 = 0
+            /// What stays, and why — one line per reason. Empty when all of it went.
+            var problems: [String] = []
+        }
+        var targets: [Target] = []
+        /// Ticked, and never reached: the user stopped before them.
+        var notReached: [String] = []
+
+        var freed: Int64 { targets.reduce(0) { $0 + $1.freed } }
+        var isComplete: Bool { notReached.isEmpty && targets.allSatisfy(\.problems.isEmpty) }
+    }
+
+    /// Worked out rather than kept: rows are measured, searches land and batches
+    /// end in any order.
+    var state: State {
+        if progress != nil { return .cleaning }
+        if !hasLoaded { return .idle }
+        let unsettled = isPreparing || searchesInFlight > 0
+            || rows.contains { $0.size == .pending || $0.size == .searching }
+        return unsettled ? .sizing : .ready
+    }
     private(set) var rows: [Row] = []
+    /// Set while a batch runs — whether or not the mode is on screen.
+    private(set) var progress: Progress?
+    /// Kept until the user has seen it (see `stop`), or starts another batch.
+    private(set) var outcome: Outcome?
+    private var hasLoaded = false
+    /// The first look at the disk has not come back yet: `rows` are none, or those
+    /// from before the refresh.
+    private var isPreparing = false
     /// Bytes freed by the last clean (before/after sizing difference).
     private(set) var lastFreed: Int64 = 0
     /// Children that could not be removed during the last clean (locked files…).
@@ -49,7 +96,7 @@ final class CleanupController {
     private(set) var lastRefused = 0
     /// Native cleaners that exited non-zero during the last clean ("Homebrew —
     /// brew cleanup: …"), and targets skipped because they became blocked since
-    /// the list was loaded. Surfaced as an alert; never retried as file removal
+    /// the list was loaded. Told in `outcome` too; never retried as file removal
     /// — the failure may be the vendor's lock doing its job.
     private(set) var lastNativeIssues: [String] = []
 
@@ -57,18 +104,23 @@ final class CleanupController {
     private let allowedRoot: String
     /// The temporary folders the stale-temporary-files target is fenced to.
     private let temporaryRoots: [String]
-    private var loadID = 0 // invalidates in-flight sizing (same pattern as Kubernetes mode)
+    @ObservationIgnored private var loadID = 0 // invalidates in-flight sizing (same pattern as Kubernetes mode)
     /// A reload asked for mid-clean is remembered and honoured when the batch
     /// lands, instead of being dropped (or worse, resetting rows under it).
-    private var pendingReload = false
+    @ObservationIgnored private var pendingReload = false
     /// Searches of the current load that have not landed yet. Sizing the rows
     /// already known can finish long before them, and `.ready` must not be
-    /// announced while rows are still on their way — the Clean button becomes
-    /// live at `.ready`.
+    /// announced while rows are still on their way.
     private var searchesInFlight = 0
     /// The load whose sizing loop is running, if any: one loop per load, so
     /// its walks never overlap — rows that land mid-loop just join its queue.
-    private var sizingLoad: Int?
+    @ObservationIgnored private var sizingLoad: Int?
+    /// Raised when the current load is over, for the walks still under way.
+    @ObservationIgnored private var loadStop = StopFlag()
+    /// Raised to end the running batch between two items.
+    @ObservationIgnored private var batchStop = StopFlag()
+    /// The vendor's cleaner being run: cancelling it ends the tool.
+    @ObservationIgnored private var nativeRun: Task<ProcessResult, Never>?
 
     /// Which native cleaner (if any) handles a target, how one is executed, and
     /// which targets are blocked outright on this machine. All injectable:
@@ -82,12 +134,13 @@ final class CleanupController {
     private let blockedReason: @Sendable (Cleanable, String) -> String?
     /// Targets whose paths depend on what is on the disk (build output,
     /// orphaned workspace state, browser profiles, temporary leftovers), as
-    /// searches with their stand-ins. Built on the main actor at every load;
-    /// the searches themselves run off it. Injectable.
-    private let discovery: (String) -> [CleanupDiscovery.Pass]
+    /// searches with their stand-ins. Injectable.
+    private let discovery: @Sendable (String) -> [CleanupDiscovery.Pass]
     /// Called on the main actor with one entry per cleaned target — the
     /// forensic trail behind field reports. Injectable so tests can collect.
     private let journal: (CleanupJournal.Entry) -> Void
+    /// How long the window may be held for the first rows (see `load`).
+    private let patience: TimeInterval
 
     /// `catalog`/`allowedRoot` are injectable so tests can run against fixtures;
     /// the app uses the built-in catalog fenced to the user's home.
@@ -108,7 +161,8 @@ final class CleanupController {
          blockedReason: @escaping @Sendable (Cleanable, String) -> String? = {
             CleanupEngine.blockedReason(for: $0, home: $1)
          },
-         discovery: ((String) -> [CleanupDiscovery.Pass])? = nil,
+         discovery: (@Sendable (String) -> [CleanupDiscovery.Pass])? = nil,
+         patience: TimeInterval = 0.1,
          journal: @escaping (CleanupJournal.Entry) -> Void = { CleanupJournal.append($0) }) {
         let temporaryRoots = temporaryRoots
             ?? (allowedRoot == NSHomeDirectory() ? TemporaryFiles.roots() : [])
@@ -119,18 +173,25 @@ final class CleanupController {
         self.nativeRunner = nativeRunner
         self.blockedReason = blockedReason
         self.discovery = discovery ?? { CleanupDiscovery.passes(home: $0, temporaryRoots: temporaryRoots) }
+        self.patience = patience
         self.journal = journal
+    }
+
+    /// The first look at the disk: which targets exist, and which searches to run.
+    private struct Draft: Sendable {
+        let rows: [Row]
+        let passes: [CleanupDiscovery.Pass]
     }
 
     func load() {
         // The model guards itself (same philosophy as DeletionGuardTests): a
         // reload during a clean would reset rows/state under the operation —
         // remember the intent and run it once the batch lands.
-        guard state != .cleaning else {
+        guard progress == nil else {
             pendingReload = true
             return
         }
-        loadID += 1
+        endLoad()
         let id = loadID
         lastFreed = 0
         lastFailures = 0
@@ -139,39 +200,72 @@ final class CleanupController {
         // Keep existing selections across a refresh; drop ones that vanished
         // (or got blocked meanwhile).
         let previouslySelected = Set(rows.filter(\.selected).map(\.id))
+
         // The hand-picked catalog is a pure list, so its rows can be shown and
-        // sized immediately. Each search walks the disk — seconds, on a
-        // developer's home or a long-lived /tmp — so its targets stand in right
-        // away, and the search swaps them for what it found the moment it
-        // lands: not after the catalog is sized, since a search that finished
-        // in a second must not wait behind a 30 GiB build cache.
-        let passes = discovery(allowedRoot)
-        rows = makeRows(CleanupEngine.detect(catalog, allowedRoot: allowedRoot,
-                                             temporaryRoots: temporaryRoots),
-                        selected: previouslySelected)
-            + passes.flatMap { $0.placeholders.map { Row(item: $0, size: .searching) } }
-        state = .sizing
-        searchesInFlight = passes.count
-        let root = allowedRoot
-        let temporaryRoots = self.temporaryRoots
-        for pass in passes {
+        // sized immediately: a few `stat`s each, over before the next frame, and
+        // the list is complete the first time it is drawn. But one of those paths
+        // may lead to a disk that has to spin up, or to a server that is gone, and
+        // then nothing on screen may wait for it — so they are asked on a thread
+        // of their own, and the window only waits as long as nobody would notice.
+        let ready = DispatchGroup()
+        ready.enter()
+        let (catalog, root, temporaryRoots) = (catalog, allowedRoot, temporaryRoots)
+        let makeRows = rowMaker(selected: previouslySelected)
+        let discovery = self.discovery
+        let box = DraftBox()
+        OwnThread.start("cleanup") {
+            box.draft = Draft(
+                rows: makeRows(CleanupEngine.detect(catalog, allowedRoot: root, temporaryRoots: temporaryRoots)),
+                passes: discovery(root))
+            ready.leave()
+        }
+        hasLoaded = true
+        if ready.wait(timeout: .now() + patience) == .success {
+            begin(box.draft, id: id, makeRows: makeRows)
+        } else {
+            isPreparing = true
+            ready.notify(queue: .main) { [weak self] in
+                MainActor.assumeIsolated { self?.begin(box.draft, id: id, makeRows: makeRows) }
+            }
+        }
+    }
+
+    /// Put up what was found, and start looking for the rest. Each search walks
+    /// the disk — seconds, on a developer's home or a long-lived /tmp — so its
+    /// targets stand in right away, and the search swaps them for what it found
+    /// the moment it lands: not after the catalog is sized, since a search that
+    /// finished in a second must not wait behind a 30 GiB build cache.
+    private func begin(_ draft: Draft?, id: Int, makeRows: @escaping RowMaker) {
+        guard id == loadID, let draft else { return }
+        isPreparing = false
+        rows = draft.rows + draft.passes.flatMap { $0.placeholders.map { Row(item: $0, size: .searching) } }
+        searchesInFlight = draft.passes.count
+        let (root, temporaryRoots) = (allowedRoot, temporaryRoots)
+        for pass in draft.passes {
+            loadStop.whenRaised { pass.stop.raise() }
             let standIns = Set(pass.placeholders.map(\.id))
             Task {
                 // Readdir-only walks: they cost little next to the sizing
                 // walks, so they all run alongside them rather than before.
-                let found = await Task.detached(priority: .userInitiated) {
-                    CleanupEngine.detect(pass.run(), allowedRoot: root, temporaryRoots: temporaryRoots)
-                }.value
+                let found = await OwnThread.run("cleanup") {
+                    makeRows(CleanupEngine.detect(pass.run(), allowedRoot: root, temporaryRoots: temporaryRoots))
+                }
                 guard id == self.loadID else { return }
-                self.join(self.makeRows(found, selected: previouslySelected), replacing: standIns)
+                self.join(found, replacing: standIns)
                 self.searchesInFlight -= 1
                 self.sizeRemaining(id: id)
-                // The search may have found nothing, or only blocked rows, in
-                // which case no `apply` runs to make the transition.
-                self.settle()
             }
         }
         sizeRemaining(id: id)
+    }
+
+    /// Whatever the current load still has under way is of no use any more.
+    private func endLoad() {
+        loadID += 1
+        loadStop.raise()
+        loadStop = StopFlag()
+        isPreparing = false
+        searchesInFlight = 0
     }
 
     /// Size the pending rows one at a time, in list order. Each sizing walk
@@ -182,16 +276,14 @@ final class CleanupController {
     private func sizeRemaining(id: Int) {
         guard sizingLoad != id else { return }
         sizingLoad = id
+        let stop = loadStop
         Task {
             while id == loadID, let item = rows.first(where: { $0.size == .pending })?.item {
-                let measure = await Task.detached(priority: .userInitiated) {
-                    CleanupEngine.size(of: item)
-                }.value
+                let measure = await OwnThread.run("cleanup") { CleanupEngine.size(of: item, stop: stop) }
                 guard id == loadID else { break }
                 apply(measure, to: item.id)
             }
             if sizingLoad == id { sizingLoad = nil }
-            settle()
         }
     }
 
@@ -212,40 +304,48 @@ final class CleanupController {
         rows += unplaced
     }
 
-    /// `.ready` once nothing is left to measure and nothing is still to arrive.
-    private func settle() {
-        guard state == .sizing, searchesInFlight == 0,
-              !rows.contains(where: { $0.size == .pending || $0.size == .searching }) else { return }
-        state = .ready
-    }
+    private typealias RowMaker = @Sendable ([Cleanable]) -> [Row]
 
     /// Rows for a detected batch, with the blocked reasons resolved and the
     /// pre-refresh selection carried over. Shared by the catalog and the
-    /// discovered batch so both get identical treatment.
-    private func makeRows(_ items: [Cleanable], selected: Set<String>) -> [Row] {
-        items.map { item in
-            let blocked = blockedReason(item, allowedRoot)
-            return Row(item: item,
-                       nativeLabel: nativeLookup(item.id, allowedRoot)?.label,
-                       size: blocked.map(SizeState.blocked) ?? .pending,
-                       selected: selected.contains(item.id) && blocked == nil)
+    /// discovered batch so both get identical treatment. It reads the disk, so it
+    /// runs where the detection does.
+    private func rowMaker(selected: Set<String>) -> RowMaker {
+        let (blockedReason, nativeLookup, root) = (blockedReason, nativeLookup, allowedRoot)
+        return { items in
+            items.map { item in
+                let blocked = blockedReason(item, root)
+                return Row(item: item,
+                           nativeLabel: nativeLookup(item.id, root)?.label,
+                           size: blocked.map(SizeState.blocked) ?? .pending,
+                           selected: selected.contains(item.id) && blocked == nil)
+            }
         }
     }
 
-    func refresh() { load() }
-    /// Leaving the mode detaches the UI from in-flight work (sizing results are
-    /// dropped, a running batch stops publishing) — it never aborts deletions
-    /// the user confirmed.
+    /// Written by the thread that looks, read once it is done.
+    private final class DraftBox: @unchecked Sendable { var draft: Draft? }
+
+    /// Asked for by the user, who has read what the last batch did.
+    func refresh() {
+        if progress == nil { outcome = nil }
+        load()
+    }
+
+    /// Leaving the mode ends the searches and the sizing, and detaches the list
+    /// from a running batch — it never aborts deletions the user confirmed. What
+    /// they came to is told on the way back, unless it was on screen already.
     func stop() {
-        loadID += 1
+        endLoad()
         pendingReload = false
-        searchesInFlight = 0
+        if progress == nil { outcome = nil }
     }
 
     /// The model guards itself: a pending/denied/blocked row cannot be selected
-    /// however the call arrives, not just because the checkbox is disabled.
+    /// however the call arrives, not just because the checkbox is disabled. Nor
+    /// does the selection move under a running batch.
     func toggle(_ id: String) {
-        guard let idx = rows.firstIndex(where: { $0.id == id }),
+        guard progress == nil, let idx = rows.firstIndex(where: { $0.id == id }),
               rows[idx].size.isSelectable else { return }
         rows[idx].selected.toggle()
     }
@@ -274,6 +374,7 @@ final class CleanupController {
 
     /// Standard macOS cycle: all → none; none or mixed → all.
     func toggleAll() {
+        guard progress == nil else { return }
         let target = selectAllState != .all
         for idx in rows.indices where isBulkSelectable(rows[idx]) {
             rows[idx].selected = target
@@ -303,92 +404,180 @@ final class CleanupController {
 
     // MARK: Cleaning
 
+    /// Whether the ticked rows can be cleaned now: all of them measured, whatever
+    /// is still being looked for elsewhere in the list.
+    var canClean: Bool { !selectedRows.isEmpty && cleanWaitsFor == nil }
+
+    /// Why ticked rows cannot be cleaned yet, when they cannot.
+    var cleanWaitsFor: String? {
+        if progress != nil { return "Another clean is still running" }
+        if isPreparing { return "Still looking at what is on the disk" }
+        // A selection carried over a refresh is measured again first: the
+        // confirmation states a size.
+        let unmeasured = selectedRows.filter { !$0.size.isSelectable }.map(\.item.name)
+        return unmeasured.isEmpty ? nil : "Still measuring \(unmeasured.joined(separator: ", "))"
+    }
+
     /// Empty the selected targets, then re-size them so the freed bytes shown
-    /// are measured, not assumed. Only starts from `.ready` — never mid-sizing.
-    /// A confirmed batch always runs to completion: leaving the mode detaches
-    /// the UI (`loadID` guards the writes), never the deletions, and the
-    /// controller always lands back on a terminal state — an abandoned
-    /// `.cleaning` would brick the mode (`load()` refuses under it).
+    /// are measured, not assumed.
+    /// A confirmed batch runs to completion unless the user stops it
+    /// (`stopCleaning`): leaving the mode detaches the UI (`loadID` guards the
+    /// writes), never the deletions, and `progress` always ends — an abandoned
+    /// one would brick the mode (`load()` refuses under it).
     ///
     /// Each target is asked again whether it may be cleaned at all, right
     /// before it is: the list can have been on screen for hours, and the app
     /// that owns a cache may have been opened since.
     func cleanSelected() async {
-        guard state == .ready, !selectedRows.isEmpty else { return }
-        state = .cleaning
+        guard canClean else { return }
         let id = loadID
-        var before = totalSelected
-        let targets = selectedRows.map(\.item)
-        let root = allowedRoot
-        let temporaryRoots = self.temporaryRoots
+        let targets = selectedRows
+        let (root, temporaryRoots) = (allowedRoot, temporaryRoots)
+        let (blockedReason, nativeLookup) = (blockedReason, nativeLookup)
+        let stop = StopFlag()
+        batchStop = stop
+        progress = Progress(count: targets.count)
+        outcome = nil
 
+        var done = Outcome()
         var failures = 0
         var refused = 0
         var issues: [String] = []
         let active = ToolActivity.activeTools(for: Set(targets.map(\.id)))
-        for item in targets {
-            var entry = CleanupJournal.Entry(
-                targetID: item.id, engine: "file", paths: item.paths,
-                bytesBefore: rows.first(where: { $0.id == item.id })?.size.bytes ?? 0)
+        for (index, row) in targets.enumerated() {
+            if stop.isRaised {
+                done.notReached = targets[index...].map(\.item.name)
+                break
+            }
+            let item = row.item
+            progress?.name = item.name
+            progress?.rank = index + 1
+            var target = Outcome.Target(id: item.id, name: item.name)
+            var entry = CleanupJournal.Entry(targetID: item.id, engine: "file", paths: item.paths,
+                                             bytesBefore: row.size.bytes)
             entry.activeTools = active[item.id]?.sorted() ?? []
-            if let reason = blockedReason(item, root) {
+            // Availability is resolved at clean time, not load time: the label
+            // shown is a promise, the decision here is the truth.
+            let (reason, native) = await OwnThread.run("cleanup") {
+                (blockedReason(item, root), nativeLookup(item.id, root))
+            }
+            if let reason {
                 entry.refused = item.paths.count
-                entry.bytesAfter = entry.bytesBefore
-                before -= entry.bytesBefore // still there: not part of what was freed
+                entry.bytesAfter = entry.bytesBefore // still there: not part of what was freed
                 entry.diagnostic = reason
                 journal(entry)
                 issues.append("\(item.name) — \(reason)")
+                target.problems = [reason]
+                done.targets.append(target)
                 if id == loadID, let idx = rows.firstIndex(where: { $0.id == item.id }) {
                     rows[idx].size = .blocked(reason)
                     rows[idx].selected = false
                 }
                 continue
             }
-            // Availability is resolved at clean time, not load time: the label
-            // shown is a promise, the decision here is the truth.
-            if let native = nativeLookup(item.id, root) {
+            if let native {
                 entry.engine = native.label
                 journal(entry.started)
-                let result = await nativeRunner(native)
+                let result = await run(native, unless: stop)
                 if !result.ok {
-                    entry.diagnostic = result.diagnostic
-                    issues.append("\(item.name) — \(native.label): \(result.diagnostic)")
+                    entry.diagnostic = stop.isRaised ? "stopped by the user" : result.diagnostic
+                    target.problems = ["\(native.label): \(entry.diagnostic ?? "")"]
+                    if !stop.isRaised { issues.append("\(item.name) — \(native.label): \(result.diagnostic)") }
                 }
             } else {
                 journal(entry.started)
-                let result = await Task.detached(priority: .userInitiated) {
-                    CleanupEngine.clean(item, allowedRoot: root, temporaryRoots: temporaryRoots)
-                }.value
+                let (result, kept) = await OwnThread.run("cleanup") {
+                    var kept = KeptPaths()
+                    let result = CleanupEngine.clean(
+                        item, allowedRoot: root, temporaryRoots: temporaryRoots, stop: stop) { kept.add($0, $1) }
+                    return (result, kept)
+                }
                 entry.removed = result.removed
                 entry.failed = result.failed
                 entry.refused = result.refused
                 failures += result.failed
                 refused += result.refused
+                target.problems = kept.lines
+                if stop.isRaised {
+                    entry.diagnostic = "stopped by the user"
+                    target.problems.append("stopped part-way, what is left was not touched")
+                }
             }
-            let measure = await Task.detached(priority: .userInitiated) {
-                CleanupEngine.size(of: item)
-            }.value
-            if case .sized(let bytes) = measure { entry.bytesAfter = bytes }
+            let measure = await OwnThread.run("cleanup") { CleanupEngine.size(of: item) }
+            if case .sized(let bytes) = measure {
+                entry.bytesAfter = bytes
+                target.freed = max(0, entry.bytesBefore - bytes)
+            }
             entry.timestamp = .init()
             journal(entry)
-            if id == loadID { apply(measure, to: item.id) } // UI only — the batch continues
+            done.targets.append(target)
+            if id == loadID { // UI only — the batch continues
+                apply(measure, to: item.id)
+                if let idx = rows.firstIndex(where: { $0.id == item.id }) { rows[idx].selected = false }
+            }
         }
 
         if id == loadID { // results belong to the session that confirmed them
             lastFailures = failures
             lastRefused = refused
             lastNativeIssues = issues
-            lastFreed = max(0, before - totalSelected)
-            for idx in rows.indices { rows[idx].selected = false }
+            lastFreed = done.freed
         }
-        state = .ready
+        outcome = done
+        progress = nil
         if pendingReload {
             pendingReload = false
             load()
         }
     }
 
-    func dismissNativeIssues() { lastNativeIssues = [] }
+    /// End the running batch: the vendor's cleaner is told to wind up, a removal
+    /// ends between two items. What is gone stays gone.
+    func stopCleaning() {
+        guard progress != nil else { return }
+        progress?.isStopping = true
+        batchStop.raise()
+        nativeRun?.cancel()
+    }
+
+    func dismissOutcome() { outcome = nil }
+
+    private func run(_ native: NativeCleaner, unless stop: StopFlag) async -> ProcessResult {
+        guard !stop.isRaised else {
+            return ProcessResult(stdout: Data(), stderr: Data("cancelled".utf8), exitCode: -1, timedOut: false)
+        }
+        let nativeRunner = self.nativeRunner
+        let run = Task { await nativeRunner(native) }
+        nativeRun = run
+        defer { nativeRun = nil }
+        return await run.value
+    }
+
+    /// The paths a removal left, by reason: a target can have thousands, and what
+    /// is worth reading is why, how many, and where to look.
+    struct KeptPaths: Sendable {
+        private var reasons: [String] = []
+        private var paths: [String: (count: Int, first: String)] = [:]
+
+        mutating func add(_ path: String, _ reason: String) {
+            if let known = paths[reason] {
+                paths[reason] = (known.count + 1, known.first)
+            } else {
+                reasons.append(reason)
+                paths[reason] = (1, path)
+            }
+        }
+
+        var lines: [String] {
+            reasons.compactMap { reason in
+                paths[reason].map { kept in
+                    let home = NSHomeDirectory()
+                    let path = kept.first.hasPrefix(home + "/") ? "~" + kept.first.dropFirst(home.count) : kept.first
+                    return kept.count == 1 ? "\(path): \(reason)" : "\(kept.count) items: \(reason) — \(path)…"
+                }
+            }
+        }
+    }
 
     // MARK: Private
 
@@ -401,7 +590,6 @@ final class CleanupController {
         case .sized(let bytes): rows[idx].size = .sized(bytes)
         case .denied: rows[idx].size = .denied
         }
-        settle()
     }
 }
 

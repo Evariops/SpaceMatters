@@ -4,10 +4,18 @@ import Observation
 /// Drives the Kubernetes storage mode. Loads **progressively** — PVCs first, then
 /// the pod tree, then live usage node-by-node — so the screen fills in as data
 /// arrives instead of blocking on a single call. Read-only.
+///
+/// Every question can go unanswered, and each case is told apart: no claims at
+/// all is `.failed`, anything after them is a line in `problems` beside what did
+/// arrive.
 @MainActor
 @Observable
 final class KubernetesController {
-    enum State: Equatable { case idle, loading, ready }
+    enum State: Equatable {
+        case idle, loading, ready
+        /// The cluster did not list its claims; the message names the cause.
+        case failed(String)
+    }
     enum Metric: String, CaseIterable, Identifiable {
         case capacity, used
         var id: String { rawValue }
@@ -16,6 +24,12 @@ final class KubernetesController {
 
     private(set) var state: State = .idle
     private(set) var contextName = ""
+    /// True once the claims are listed, even when there are none.
+    private(set) var hasContent = false
+    /// What the cluster is being asked right now.
+    private(set) var step: String?
+    /// What it would not say, while it answered the rest.
+    private(set) var problems: [String] = []
     private(set) var pvcs: [PVCInfo] = []
     private(set) var pods: [PodInfo] = []
     /// False until the pods are listed, and for good when the cluster refuses:
@@ -42,7 +56,14 @@ final class KubernetesController {
     var expandedPods: Set<String> = []
 
     private var context: String?
-    private var loadID = 0
+    @ObservationIgnored private var loadID = 0
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    /// Where `kubectl` is, asked at every load: it may have been installed since.
+    @ObservationIgnored private let kubectl: @Sendable () -> String?
+
+    init(kubectl: @escaping @Sendable () -> String? = { VMProbe.locate("kubectl") }) {
+        self.kubectl = kubectl
+    }
 
     func size(_ pvc: PVCInfo) -> Int64 { metric == .capacity ? pvc.capacity : (pvc.used ?? 0) }
 
@@ -57,72 +78,148 @@ final class KubernetesController {
     // MARK: Lifecycle (progressive)
 
     func load(context: String) {
-        loadID += 1
-        let id = loadID
         self.context = context
         contextName = context
-        state = .loading
+        hasContent = false
         pvcs = []; pods = []; pvs = []
         podsListed = false
         // Live usage may not exist on this cluster; sizing by it would then
         // leave an empty map with its picker disabled.
         metric = .capacity
         selection = nil; expandedNamespaces = []; expandedPods = []
-        usageAvailable = false; nodesScanned = 0; nodesTotal = 0
-        Task { await streamLoad(context: context, id: id) }
+        usageAvailable = false
+        start(context)
     }
 
-    func refresh() { if let context { load(context: context) } }
-    func stop() { loadID += 1 } // invalidate any in-flight load
+    /// Ask again, behind what is on screen: the outline keeps its open rows and
+    /// its figures until the new ones replace them.
+    func refresh() {
+        guard let context, state != .loading else { return }
+        start(context)
+    }
 
-    private func streamLoad(context: String, id: Int) async {
+    /// Leaving the mode ends the load: nobody is waiting for it any more.
+    func stop() {
+        endLoad()
+        state = .idle
+    }
+
+    /// Give up on a cluster that takes too long. What arrived stays.
+    func cancelLoad() {
+        guard state == .loading else { return }
+        let asked = step
+        endLoad()
+        if hasContent {
+            problems.append("Stopped\(asked.map { " while: " + $0.replacingOccurrences(of: "…", with: "").lowercased() } ?? "")")
+            state = .ready
+        } else {
+            state = .failed("Stopped before the cluster had answered.")
+        }
+    }
+
+    private func endLoad() {
+        loadID += 1
+        loadTask?.cancel()
+        loadTask = nil
+        step = nil
+    }
+
+    private func start(_ context: String) {
+        endLoad()
+        let id = loadID
+        state = .loading
+        problems = []
+        nodesScanned = 0; nodesTotal = 0
+        let kubectl = self.kubectl()
+        loadTask = Task { await self.streamLoad(context: context, kubectl: kubectl, id: id) }
+    }
+
+    /// Ask one question of the load `id`. Nil when the load is over: it was left
+    /// or superseded, or the question went unanswered at its deadline — the next
+    /// ones would too. A refusal is noted, and `fallback` stands in.
+    private func ask<T>(_ id: Int, _ step: String, _ what: String, otherwise fallback: T,
+                        _ query: () async throws -> T) async -> T? {
+        guard id == loadID else { return nil }
+        self.step = step
+        do {
+            let answer = try await query()
+            return id == loadID ? answer : nil
+        } catch {
+            guard id == loadID else { return nil }
+            problems.append("\(what): \(VMProbe.reason(error))")
+            return (error as? ToolFailure)?.timedOut == true ? nil : fallback
+        }
+    }
+
+    private func streamLoad(context: String, kubectl: String?, id: Int) async {
+        // Figures already on screen stand until their node reports again.
+        let known = Dictionary(pvcs.compactMap { pvc in pvc.used.map { (pvc.id, $0) } }, uniquingKeysWith: { a, _ in a })
+
         // 1) PVCs — show them immediately (capacity bars).
-        let pvcList = await Task.detached(priority: .userInitiated) { K8sQueries.pvcs(context: context) }.value
-        guard id == loadID else { return }
-        pvcs = pvcList
+        step = "Listing volume claims…"
+        do {
+            let list = try await K8sQueries.pvcs(context: context, kubectl: kubectl)
+            guard id == loadID else { return }
+            pvcs = list.map { var pvc = $0; pvc.used = known[pvc.id]; return pvc }
+            hasContent = true
+            if case .pvc(let selected) = selection, !pvcs.contains(where: { $0.id == selected }) { selection = nil }
+        } catch {
+            guard id == loadID else { return }
+            step = nil
+            if hasContent {
+                problems = ["Could not refresh — \(VMProbe.reason(error)). These are the previous figures."]
+                state = .ready
+            } else {
+                state = .failed(VMProbe.reason(error))
+            }
+            return
+        }
         // Tree starts collapsed; the treemap still shows everything.
 
-        // 2) Pods — regroup the tree under their pods.
-        let podList = await Task.detached(priority: .userInitiated) { K8sQueries.readablePods(context: context) }.value
+        await completeLoad(context: context, kubectl: kubectl, id: id)
         guard id == loadID else { return }
+        step = nil
+        state = .ready
+    }
+
+    /// What the claims are used by and how full they are. Each question that
+    /// fails leaves its line in `problems`.
+    private func completeLoad(context: String, kubectl: String?, id: Int) async {
+        // 2) Pods — regroup the tree under their pods.
+        guard let podList = await ask(id, "Listing pods…", "Pods", otherwise: nil as [PodInfo]?, {
+            try await K8sQueries.pods(context: context, kubectl: kubectl)
+        }) else { return }
         pods = podList ?? []
         podsListed = podList != nil
 
         // 3) PVs (reclaimable).
-        let pvList = await Task.detached(priority: .userInitiated) { K8sQueries.pvs(context: context) }.value
-        guard id == loadID else { return }
+        guard let pvList = await ask(id, "Listing volumes…", "Released volumes", otherwise: [], {
+            try await K8sQueries.pvs(context: context, kubectl: kubectl)
+        }) else { return }
         pvs = pvList
 
         // 4) Live usage, node by node — bars fill in as each node reports.
-        let nodes = await Task.detached(priority: .userInitiated) { K8sQueries.nodeNames(context: context) }.value
-        guard id == loadID else { return }
+        guard let nodes = await ask(id, "Listing nodes…", "Live usage", otherwise: [], {
+            try await K8sQueries.nodeNames(context: context, kubectl: kubectl)
+        }) else { return }
+        step = "Reading live usage…"
         nodesTotal = nodes.count
-
-        // Fan out node usage with a bounded number in flight (kubelets tolerate it)
-        // so a 50-node cluster fills its gauges in seconds, not ~half a minute. A
-        // dead node just times out in its slot instead of stalling the whole line.
-        await withTaskGroup(of: [String: Int64].self) { group in
-            var next = nodes.makeIterator()
-            let maxInFlight = min(6, nodes.count)
-            for _ in 0..<maxInFlight {
-                if let node = next.next() {
-                    group.addTask { await K8sQueries.nodeUsageAsync(context: context, node: node) }
-                }
-            }
-            while let usage = await group.next() {
-                if id != loadID { group.cancelAll(); return }
-                nodesScanned += 1
-                if !usage.isEmpty { usageAvailable = true; applyUsage(usage) }
-                if let node = next.next() {
-                    group.addTask { await K8sQueries.nodeUsageAsync(context: context, node: node) }
-                }
-            }
+        let (used, problem) = await K8sQueries.usage(of: nodes, context: context, kubectl: kubectl) { usage in
+            self.applyUsage(usage, id: id)
         }
         guard id == loadID else { return }
-        state = .ready
+        if let problem { problems.append(problem) }
+        // A figure from before the refresh that no node confirmed is not live.
+        pvcs = pvcs.map { var pvc = $0; pvc.used = used[pvc.id]; return pvc }
+        usageAvailable = !used.isEmpty
+        if !usageAvailable { metric = .capacity }
     }
 
-    private func applyUsage(_ usage: [String: Int64]) {
+    private func applyUsage(_ usage: [String: Int64], id: Int) {
+        guard id == loadID else { return }
+        nodesScanned += 1
+        guard !usage.isEmpty else { return }
+        usageAvailable = true
         pvcs = pvcs.map { pvc in
             guard let used = usage[pvc.id] else { return pvc }
             var p = pvc; p.used = used; return p

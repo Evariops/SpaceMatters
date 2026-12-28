@@ -443,7 +443,7 @@ final class ScanController {
         baselineGeneration += 1
         let (path, generation) = (rootPath, baselineGeneration)
         Task { @MainActor in
-            let free = await Task.detached(priority: .utility) { Self.volumeFreeBytes(at: path) }.value
+            let free = await OwnThread.run("tree", within: 10) { Self.volumeFreeBytes(at: path) } ?? nil
             guard generation == self.baselineGeneration, let free else { return }
             // What was applied meanwhile was on the disk when it was measured.
             self.baselineFreeBytes = free + self.appliedPhysicalDelta
@@ -623,11 +623,21 @@ final class ScanController {
         Task { @MainActor in
             // Asks the runtime where it stores containers: seconds on a busy VM,
             // and up to a timeout on a stuck one.
-            let cmd = await Task.detached(priority: .userInitiated) {
-                VMProbe.scanCommand(machine: machine, scope: scope)
-            }.value
+            let answer: Result<VMProbe.ScanCommand, any Error>
+            do { answer = .success(try await VMProbe.scanCommand(machine: machine, scope: scope)) } catch { answer = .failure(error) }
             // Home, Stop or another scan in the meantime.
             guard epoch == self.treeEpoch, self.phase == .scanning else { return }
+            let cmd: VMProbe.ScanCommand
+            switch answer {
+            case .success(let command): cmd = command
+            case .failure(let error):
+                // Better no scan than one of a folder the images are not in.
+                self.cancel()
+                self.failureMessage = "Could not find where \(machine.runtime.rawValue) keeps its containers: "
+                    + "\(VMProbe.reason(error)). Scan the full disk of “\(machine.name)”, or try again."
+                self.phase = .failed
+                return
+            }
             let node = FSNode(name: name, parent: nil)
             let scanner = CommandScanner(
                 root: node, rootPath: cmd.rootPath, executable: cmd.executable, arguments: cmd.arguments,
@@ -735,7 +745,7 @@ final class ScanController {
             drainingCancelledScan = true
             let epoch = treeEpoch
             Task { @MainActor [weak self] in
-                await Task.detached(priority: .userInitiated) { ds.waitUntilFinished() }.value
+                await OwnThread.run("tree") { ds.waitUntilFinished() }
                 if let self, self.treeEpoch == epoch { self.drainingCancelledScan = false }
             }
         }
@@ -1005,9 +1015,9 @@ final class ScanController {
         fileListingsInFlight.insert(key)
         let epoch = treeEpoch
         Task { @MainActor in
-            let items = await Task.detached(priority: .userInitiated) {
+            let items = await OwnThread.run("tree") {
                 Self.biggest(DatalessPolicy.withoutDownloading { Self.enumerateFiles(dirPath: dirPath) })
-            }.value
+            }
             self.fileListingsInFlight.remove(key)
             guard epoch == self.treeEpoch, !node.isDetached else { return }
             // The folder changed while it was being listed: these items describe
@@ -1294,9 +1304,10 @@ final class ScanController {
         seedsUnresolved = true
         let epoch = treeEpoch
         Task { @MainActor in
-            let resolved = await Task.detached(priority: .userInitiated) {
+            // Unanswered, the path as given has to do.
+            let resolved = await OwnThread.run("tree", within: 10) {
                 given.map { TreeQuery.canonicalPath($0.path) }
-            }.value
+            } ?? given.map(\.path)
             guard epoch == self.treeEpoch else { return }
             for (base, path) in zip(given, resolved) where path != base.path {
                 self.seedBases.append(.init(node: base.node, path: path, treePath: base.treePath))
@@ -1743,7 +1754,7 @@ final class ScanController {
         guard let folder else {
             return .refused("\(name) is no longer in the scan: it was moved or deleted in the meantime.")
         }
-        let kind = await Task.detached(priority: .userInitiated) { Self.kindOnDisk(target.path) }.value
+        let kind = await OwnThread.run("tree") { Self.kindOnDisk(target.path) }
         guard epoch == treeEpoch else { return .refused(Self.interrupted(target.name)) }
         guard let kind else {
             return .refused("\(name) is no longer on the disk: it was moved or deleted in the meantime.")
@@ -1900,9 +1911,9 @@ final class ScanController {
         var content = exact ? nil : storedExtTable(ofSubtree: node, at: path).map { (table: $0, sawHardlinks: false) }
         let readLater = !permanently && booked.count > Self.filesReadBeforeTrash
         let mustRead = content == nil && !readLater
-        let (read, census) = await Task.detached(priority: .userInitiated) {
+        let (read, census) = await OwnThread.run("tree") {
             (mustRead ? DirectoryScanner.subtreeExtensions(path: path, hardlinkAware: exact) : nil, Self.census(of: node))
-        }.value
+        }
         guard epoch == treeEpoch else { return .refused(Self.interrupted(node.name)) }
         content = content ?? read
 
@@ -1961,9 +1972,9 @@ final class ScanController {
         publish() // the rows are gone; what follows is bookkeeping
         let exact = countingMode == .exact
         for folder in aftermath.folders {
-            let content = await Task.detached(priority: .userInitiated) {
+            let content = await OwnThread.run("tree") {
                 folder.path.map { DirectoryScanner.subtreeExtensions(path: $0, hardlinkAware: exact) }
-            }.value
+            }
             guard epoch == treeEpoch else { return }
             // Without Full Disk Access the Trash can't be read: the table then says
             // that it is off, as after any change it couldn't follow.
@@ -2096,7 +2107,7 @@ final class ScanController {
         // The blocks of a file with several names stay in use through the others.
         var shared = false
         if countingMode == .exact {
-            shared = await Task.detached(priority: .userInitiated) { (Self.kindOnDisk(path)?.links ?? 1) > 1 }.value
+            shared = await OwnThread.run("tree") { (Self.kindOnDisk(path)?.links ?? 1) > 1 }
             guard epoch == treeEpoch else { return .refused(Self.interrupted(file.name)) }
         }
         willTouchDisk()
@@ -2107,6 +2118,9 @@ final class ScanController {
         return .removed
     }
 
+    /// What is mounted on this Mac. Injectable: a test cannot mount a disk.
+    @ObservationIgnored var mountPoints: @Sendable () -> [String]? = { CleanupEngine.mountPoints() }
+
     /// The blocking filesystem call, kept off the main actor.
     private func diskRemove(path: String, permanently: Bool, items: Int64) async
         -> (failure: String?, isGone: Bool, trashed: String?) {
@@ -2116,7 +2130,12 @@ final class ScanController {
             if removal?.isStopping == true { watch.stop() }
         }
         defer { removalWatch = nil }
-        let work = Task.detached(priority: .userInitiated) { () -> (failure: String?, isGone: Bool, trashed: String?) in
+        let mountPoints = self.mountPoints
+        let remove = { @Sendable () -> (failure: String?, isGone: Bool, trashed: String?) in
+            // What is mounted inside was never counted, and is not this folder's to take.
+            if let obstacle = CleanupEngine.mountObstacle(path, mountPoints()) {
+                return ("“\((path as NSString).lastPathComponent)” was left in place: \(obstacle).", false, nil)
+            }
             var failure: String?
             var trashed: NSURL?
             do {
@@ -2137,7 +2156,7 @@ final class ScanController {
             }
             return (failure, isGone, trashed?.path)
         }
-        guard permanently, removal != nil, items > 1 else { return await work.value }
+        guard permanently, removal != nil, items > 1 else { return await OwnThread.run("removal", remove) }
         removal?.done = 0
         removal?.total = items
         let ticker = Task { @MainActor [weak self] in
@@ -2150,7 +2169,7 @@ final class ScanController {
             ticker.cancel()
             removal?.total = 0
         }
-        return await work.value
+        return await OwnThread.run("removal", remove)
     }
 
     /// Re-scan a directory's subtree from disk and reconcile it into the live tree:
@@ -2191,10 +2210,10 @@ final class ScanController {
         activeSubScan = sub
         activeReread = sub
         sub.start()
-        let (before, after) = await Task.detached(priority: .userInitiated) {
+        let (before, after) = await OwnThread.run("tree") {
             sub.waitUntilFinished()
             return (Self.census(of: node), Self.census(of: sub.root))
-        }.value
+        }
         activeSubScan = nil
         activeReread = nil
         // Torn down mid-re-scan (Rescan/Home), or stopped by the user.
@@ -2462,7 +2481,7 @@ final class ScanController {
     private func refreshDriftBytes() async {
         guard scanReplay == .none, baselineFreeBytes != nil else { return }
         let (path, generation) = (rootPath, baselineGeneration)
-        let free = await Task.detached(priority: .utility) { Self.volumeFreeBytes(at: path) }.value
+        let free = await OwnThread.run("tree", within: 10) { Self.volumeFreeBytes(at: path) } ?? nil
         guard generation == baselineGeneration, scanReplay == .none, let base = baselineFreeBytes, let free else { return }
         driftBytes = (base - free) - appliedPhysicalDelta
     }
@@ -3068,14 +3087,20 @@ final class ScanController {
     }
 
     /// `body` on every item, a few at a time, in the order of the items.
-    nonisolated private static func inParallel<T, R>(_ items: [T], _ body: @escaping (T) -> R) async -> [R] {
+    nonisolated private static func inParallel<T: Sendable, R: Sendable>(
+        _ items: [T], _ body: @escaping @Sendable (T) -> R
+    ) async -> [R] {
         let lanes = min(4, items.count)
-        guard lanes > 1 else { return items.map { item in DatalessPolicy.withoutDownloading { body(item) } } }
+        guard lanes > 1 else {
+            return await OwnThread.run("tree") { DatalessPolicy.withoutDownloading { items.map(body) } }
+        }
         return await withTaskGroup(of: [(Int, R)].self) { group in
             for lane in 0..<lanes {
                 group.addTask {
-                    DatalessPolicy.withoutDownloading {
-                        stride(from: lane, to: items.count, by: lanes).map { ($0, body(items[$0])) }
+                    await OwnThread.run("tree") {
+                        DatalessPolicy.withoutDownloading {
+                            stride(from: lane, to: items.count, by: lanes).map { ($0, body(items[$0])) }
+                        }
                     }
                 }
             }
@@ -3209,10 +3234,10 @@ final class ScanController {
         let sub = DirectoryScanner(root: first.node, seeds: seeds, skipPaths: skipPaths, exact: countingMode == .exact)
         activeSubScan = sub
         sub.start()
-        let unreadable = await Task.detached(priority: .userInitiated) { [seeds] in
+        let unreadable = await OwnThread.run("tree") { [seeds] in
             sub.waitUntilFinished()
             return seeds.reduce(0) { $0 + Self.census(of: $1.node).unreadable }
-        }.value
+        }
         activeSubScan = nil
         guard epoch == treeEpoch else { return false }
         dirCount += sub.directoryCount
@@ -3323,6 +3348,8 @@ final class ScanController {
         zoomRequestID &+= 1
     }
 
+    /// One step out: first the whole of the current folder when the camera is
+    /// inside it, then its parent.
     func zoomOut() {
         if let parent = zoomRoot?.parent {
             zoomRoot = parent

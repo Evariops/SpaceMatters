@@ -23,10 +23,17 @@ struct CleanupResultView: View {
 
             if controller.rows.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "sparkles")
-                        .font(theme.font(32)).foregroundStyle(theme.textSecondary)
-                    Text("Nothing to clean — no known caches found.")
-                        .font(theme.font(12)).foregroundStyle(theme.textSecondary)
+                    // Empty is an answer only once the disk has given it.
+                    if controller.state == .ready {
+                        Image(systemName: "sparkles")
+                            .font(theme.font(32)).foregroundStyle(theme.textSecondary)
+                        Text("Nothing to clean — no known caches found.")
+                            .font(theme.font(12)).foregroundStyle(theme.textSecondary)
+                    } else {
+                        ProgressView()
+                        Text("Looking at what is on the disk…")
+                            .font(theme.font(12)).foregroundStyle(theme.textSecondary)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -34,6 +41,10 @@ struct CleanupResultView: View {
             }
 
             Divider().overlay(theme.separator)
+            if let outcome = controller.outcome {
+                CleanupOutcomeView(outcome: outcome, dismiss: { controller.dismissOutcome() })
+                Divider().overlay(theme.separator)
+            }
             footer
         }
         .background(theme.windowBackground)
@@ -45,18 +56,12 @@ struct CleanupResultView: View {
         } message: {
             Text(confirmMessage)
         }
-        .alert("Some items were not cleaned", isPresented: Binding(
-            get: { !controller.lastNativeIssues.isEmpty },
-            set: { if !$0 { controller.dismissNativeIssues() } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(controller.lastNativeIssues.joined(separator: "\n"))
-        }
     }
 
     private var confirmMessage: String {
         let names = controller.selectedRows.map(\.item.name).joined(separator: ", ")
-        var message = "\(names) — about \(Format.bytes(controller.totalSelected)) will be reclaimed. "
+        var message = "\(names) — about \(Format.bytes(controller.totalSelected)) will be reclaimed.\n\n"
+            + "This deletes for good: nothing goes through the Trash, and it can't be undone. "
             + "Caches are re-downloaded or rebuilt on demand."
         // Targets that do not fully come back are named one by one rather than
         // covered by a blanket sentence: the warning appears exactly when it
@@ -86,7 +91,9 @@ struct CleanupResultView: View {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
             .buttonStyle(.plain).foregroundStyle(theme.textPrimary)
-            .disabled(controller.state == .cleaning)
+            .disabled(controller.progress != nil)
+            .help(controller.progress == nil ? "Look again and measure everything (⌘R)"
+                  : "Available once the clean is over")
 
             Divider().frame(height: theme.scaled(22)).overlay(theme.separator)
             Text("Low-Hanging Fruits")
@@ -114,12 +121,6 @@ struct CleanupResultView: View {
                         subtitle: foundSubtitle)
             summaryCard("Selected", value: Format.bytes(controller.totalSelected),
                         subtitle: "\(controller.selectedRows.count) of \(controller.locationCount)")
-            // Shown as soon as a clean ran — a batch where everything failed
-            // must not hide its failures behind the absent card.
-            if controller.lastFreed > 0 || controller.lastFailures > 0 || controller.lastRefused > 0 {
-                summaryCard("Freed", value: Format.bytes(controller.lastFreed),
-                            subtitle: freedSubtitle, accent: true)
-            }
             Spacer()
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
@@ -132,22 +133,13 @@ struct CleanupResultView: View {
         return "\(controller.locationCount) locations"
     }
 
-    /// Failures (in use, locked) and fence refusals (a bug indicator) are
-    /// different stories — never fold one into the other.
-    private var freedSubtitle: String {
-        var parts: [String] = []
-        if controller.lastFailures > 0 { parts.append("\(controller.lastFailures) in use or locked") }
-        if controller.lastRefused > 0 { parts.append("\(controller.lastRefused) skipped by the safety fence") }
-        return parts.isEmpty ? "measured after cleaning" : parts.joined(separator: " · ")
-    }
-
-    private func summaryCard(_ title: String, value: String, subtitle: String, accent: Bool = false) -> some View {
+    private func summaryCard(_ title: String, value: String, subtitle: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title.uppercased())
                 .font(theme.font(9, .bold)).foregroundStyle(theme.textSecondary)
             Text(value)
                 .font(theme.font(15, .semibold).monospacedDigit())
-                .foregroundStyle(accent ? theme.accent : theme.textPrimary)
+                .foregroundStyle(theme.textPrimary)
             Text(subtitle)
                 .font(theme.font(9)).foregroundStyle(theme.textSecondary)
         }
@@ -186,7 +178,7 @@ struct CleanupResultView: View {
                         }
                         CleanupRowView(row: row, theme: theme,
                                        heaviest: heaviest, total: controller.totalFound,
-                                       disabled: controller.state == .cleaning) {
+                                       disabled: controller.progress != nil) {
                             controller.toggle(row.id)
                         }
                     }
@@ -204,7 +196,7 @@ struct CleanupResultView: View {
     private var selectAllHeader: some View {
         HStack(spacing: 8) {
             CheckSquare(state: selectAllCheckState, theme: theme,
-                        disabled: controller.state == .cleaning) {
+                        disabled: controller.progress != nil) {
                 controller.toggleAll()
             }
             .accessibilityLabel("Select all")
@@ -219,7 +211,7 @@ struct CleanupResultView: View {
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
         .contentShape(Rectangle())
-        .onTapGesture { if controller.state != .cleaning { controller.toggleAll() } }
+        .onTapGesture { controller.toggleAll() }
     }
 
     private var selectAllCheckState: CheckSquare.CheckState {
@@ -234,10 +226,15 @@ struct CleanupResultView: View {
 
     private var footer: some View {
         HStack(spacing: 12) {
-            if controller.state == .cleaning {
+            if let progress = controller.progress {
                 ProgressView().controlSize(.small)
-                Text("Cleaning…")
-                    .font(theme.font(12)).foregroundStyle(theme.textSecondary)
+                Text("Cleaning \(progress.name) — \(progress.rank) of \(progress.count)")
+                    .font(theme.font(12).monospacedDigit()).foregroundStyle(theme.textPrimary)
+                    .lineLimit(1).truncationMode(.middle)
+                Button(progress.isStopping ? "Stopping…" : "Stop", action: controller.stopCleaning)
+                    .controlSize(theme.controlSize)
+                    .disabled(progress.isStopping)
+                    .help("Stop here: what is already gone stays gone, the rest stays in place.")
             } else {
                 // Not all of it is a cache any more: build output and orphaned
                 // editor state are offered too, and the footer must not promise
@@ -261,14 +258,92 @@ struct CleanupResultView: View {
                     .font(theme.font(12, .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 6)
-                    .background(Capsule().fill(controller.selectedRows.isEmpty
-                                               ? Color.gray.opacity(0.4) : theme.warningFill))
+                    .background(Capsule().fill(controller.canClean ? theme.warningFill : Color.gray.opacity(0.4)))
             }
             .buttonStyle(.plain)
-            .disabled(controller.selectedRows.isEmpty || controller.state != .ready)
+            .disabled(!controller.canClean)
+            .help(controller.canClean ? "Delete what is ticked — asks first"
+                  : controller.cleanWaitsFor ?? "Tick what to clean first")
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(theme.panelBackground)
+    }
+}
+
+/// What a clean came to, one line per target. It stays until dismissed, across a
+/// trip to another screen: an alert would be gone with the click that closed it.
+private struct CleanupOutcomeView: View {
+    let outcome: CleanupController.Outcome
+    let dismiss: () -> Void
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: outcome.isComplete ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(outcome.isComplete ? theme.verdictColor(.safe) : theme.warning)
+                    .accessibilityHidden(true)
+                Text(summary)
+                    .font(theme.font(12, .semibold)).foregroundStyle(theme.textPrimary)
+                Spacer(minLength: 8)
+                Button("Show Log") { NSWorkspace.shared.open(CleanupJournal.defaultDirectory) }
+                    .help("Every path that was handled, and what became of it")
+                Button("Dismiss", action: dismiss)
+            }
+            .controlSize(theme.controlSize)
+
+            // As tall as what it says, up to a point: a dozen targets must not
+            // push the list out of the window.
+            if lineCount > 8 {
+                ScrollView { lines }.frame(height: theme.scaled(150))
+            } else {
+                lines
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(theme.panelBackground)
+    }
+
+    /// Measured again after the removal, never assumed.
+    private var summary: String {
+        let freed = "\(Format.bytes(outcome.freed)) freed"
+        if !outcome.notReached.isEmpty { return freed + " before you stopped" }
+        return outcome.isComplete ? freed : freed + " — some items stayed"
+    }
+
+    private var lineCount: Int { outcome.targets.reduce(0) { $0 + max(1, $1.problems.count) } }
+
+    private var lines: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(outcome.targets) { target in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: target.name)
+                        .foregroundStyle(theme.textPrimary)
+                        .frame(width: theme.scaled(190), alignment: .leading)
+                        .lineLimit(1).truncationMode(.middle)
+                    Text(Format.bytes(target.freed))
+                        .font(theme.font(11).monospacedDigit())
+                        .foregroundStyle(theme.textSecondary)
+                        .frame(width: theme.scaled(70), alignment: .trailing)
+                    VStack(alignment: .leading, spacing: 1) {
+                        ForEach(target.problems, id: \.self) { problem in
+                            Text(verbatim: problem)
+                                .foregroundStyle(theme.warning)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            if !outcome.notReached.isEmpty {
+                Text("Not touched: \(outcome.notReached.joined(separator: ", "))")
+                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(theme.font(11))
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -335,6 +410,7 @@ private struct CleanupRowView: View {
                 .foregroundStyle(theme.textSecondary)
                 .lineLimit(1)
                 .layoutPriority(1)
+                .help(row.item.note) // cut short in a narrow window
 
             // The one distinction the row must carry on its face: some or all of
             // these bytes do not come back. It is also why select-all skips the

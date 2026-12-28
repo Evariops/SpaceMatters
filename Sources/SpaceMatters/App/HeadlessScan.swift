@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Headless scan used for benchmarking / correctness checks:
 ///   SpaceMatters --scan /path [/more/paths ...]
@@ -17,13 +18,33 @@ enum HeadlessScan {
         return isDirectory.boolValue ? nil : "not a folder: \(TextCell.visible(path))"
     }
 
-    /// Why the volumes of `context` cannot be listed; `nil` when they can. The
-    /// queries themselves answer an unreachable cluster with empty lists, which
-    /// read as a healthy one that has no volumes.
-    static func problem(withContext context: String) -> String? {
-        guard let kubectl = VMProbe.locate("kubectl") else { return "kubectl not found" }
-        let probe = ProcessRunner.runSync(kubectl, ["--context", context, "get", "pvc", "-A", "-o", "name"])
-        return probe.ok ? nil : "could not read \(context): \(TextCell.oneLine(probe.diagnostic))"
+    /// The command-line modes return an exit code and are done: they wait here for
+    /// what the window awaits.
+    private static func waiting<T>(for work: @escaping @Sendable () async -> T) -> T {
+        let answer = Mutex<T?>(nil)
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            let value = await work()
+            answer.withLock { $0 = value }
+            done.signal()
+        }
+        done.wait()
+        guard let value = answer.withLock({ $0 }) else { fatalError("signalled without an answer") }
+        return value
+    }
+
+    /// Same, when it can fail: the reason, ready to print.
+    private static func asking<T>(_ work: @escaping @Sendable () async throws -> T) -> Result<T, ToolFailure> {
+        waiting {
+            do { return .success(try await work()) } catch {
+                return .failure(error as? ToolFailure ?? ToolFailure(message: VMProbe.reason(error)))
+            }
+        }
+    }
+
+    /// What the tools would not say, beside the answer rather than in it.
+    private static func warn(_ problems: [String]) {
+        for problem in problems { FileHandle.standardError.write(Data("warning: \(TextCell.oneLine(problem))\n".utf8)) }
     }
 
     private static func fail(_ message: String) -> Int32 {
@@ -146,7 +167,9 @@ enum HeadlessScan {
     /// Returns an exit code (0 ok, 1 failure) so scripts can rely on it.
     @discardableResult
     static func runVM(runtime: String, scope: String) -> Int32 {
-        let machines = VMProbe.detect()
+        let found = waiting { await VMProbe.detect() }
+        warn(found.problems)
+        let machines = found.items
         print("detected VMs:")
         for m in machines {
             print("  \(m.runtime.rawValue) \(m.name) — \(m.running ? "running" : "stopped"), disk \(Format.bytes(m.diskBytes))")
@@ -159,7 +182,11 @@ enum HeadlessScan {
         }
 
         let vmScope: VMScope = (scope.lowercased() == "containers") ? .containers : .full
-        let cmd = VMProbe.scanCommand(machine: machine, scope: vmScope)
+        let cmd: VMProbe.ScanCommand
+        switch asking({ try await VMProbe.scanCommand(machine: machine, scope: vmScope) }) {
+        case .success(let command): cmd = command
+        case .failure(let failure): return fail("could not find the containers: \(TextCell.oneLine(failure.message))")
+        }
         print("scanning \(machine.runtime.rawValue) (\(vmScope.rawValue)) root=\(cmd.rootPath)")
 
         let root = FSNode(name: machine.name, parent: nil)
@@ -195,11 +222,17 @@ enum HeadlessScan {
 
     @discardableResult
     static func runContainers() -> Int32 {
-        guard let engine = ContainerProbe.detect().first else {
-            return fail("no reachable container engine")
+        let found = waiting { await ContainerProbe.detect() }
+        guard let engine = found.items.first else {
+            return fail(found.problems.first.map(TextCell.oneLine) ?? "no reachable container engine")
         }
         print("engine: \(engine.displayName) (\(engine.executable))")
-        let snap = ContainerQueries.fetchAll(engine)
+        let snap: ContainerQueries.Snapshot
+        switch asking({ try await ContainerQueries.fetchAll(engine) }) {
+        case .success(let answer): snap = answer
+        case .failure(let failure): return fail(TextCell.oneLine(failure.message))
+        }
+        warn(snap.problems)
         print("df:")
         for r in snap.df {
             print("  \(r.type): size=\(Format.bytes(r.size)) reclaimable=\(Format.bytes(r.reclaimable)) total=\(r.total) active=\(r.active)")
@@ -210,9 +243,13 @@ enum HeadlessScan {
         }
         if let biggest = snap.images.max(by: { $0.size < $1.size }) {
             print("layers of \(TextCell.visible(biggest.name)):")
-            for layer in ContainerQueries.history(engine, imageID: biggest.id).prefix(8) {
-                print(String(format: "  %9@  %@", Format.bytes(layer.size) as NSString,
-                             TextCell.oneLine(String(layer.command.prefix(64))) as NSString))
+            switch asking({ try await ContainerQueries.history(engine, imageID: biggest.id) }) {
+            case .failure(let failure): warn(["layers: \(failure.message)"])
+            case .success(let layers):
+                for layer in layers.prefix(8) {
+                    print(String(format: "  %9@  %@", Format.bytes(layer.size) as NSString,
+                                 TextCell.oneLine(String(layer.command.prefix(64))) as NSString))
+                }
             }
         }
         print("containers: \(snap.containers.count), volumes: \(snap.volumes.count)")
@@ -221,21 +258,21 @@ enum HeadlessScan {
 
     @discardableResult
     static func runK8s(context: String?) -> Int32 {
-        let contexts = K8sProbe.contexts()
+        let found = waiting { await K8sProbe.contexts() }
+        warn(found.problems)
+        let contexts = found.items
         print("contexts: \(contexts.map { $0.isCurrent ? "\($0.name)*" : $0.name }.joined(separator: ", "))")
         guard let ctx = context ?? contexts.first(where: \.isCurrent)?.name ?? contexts.first?.name else {
             return fail("no kube context")
         }
         print("analyzing context: \(ctx)")
-        if let problem = problem(withContext: ctx) { return fail(problem) }
-        var pvcs = K8sQueries.pvcs(context: ctx)
-        let pods = K8sQueries.pods(context: ctx)
-        let pvs = K8sQueries.pvs(context: ctx)
-        var usage: [String: Int64] = [:]
-        for node in K8sQueries.nodeNames(context: ctx) {
-            for (k, v) in K8sQueries.nodeUsage(context: ctx, node: node) { usage[k] = v }
+        let volumes: K8sVolumes
+        switch asking({ try await K8sVolumes.read(context: ctx) }) {
+        case .success(let answer): volumes = answer
+        case .failure(let failure): return fail("could not read \(ctx): \(TextCell.oneLine(failure.message))")
         }
-        pvcs = pvcs.map { var p = $0; if let u = usage[p.id] { p.used = u }; return p }
+        warn(volumes.problems)
+        let (pvcs, pods, pvs) = (volumes.pvcs, volumes.pods, volumes.pvs)
 
         let totalCap = pvcs.reduce(0) { $0 + $1.capacity }
         let totalUsed = pvcs.compactMap(\.used).reduce(0, +)

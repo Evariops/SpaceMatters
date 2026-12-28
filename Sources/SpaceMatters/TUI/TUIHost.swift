@@ -65,6 +65,8 @@ struct TUISources {
     var machines: [VMMachine] = []
     var contexts: [K8sContext] = []
     var engines: [ContainerEngine] = []
+    /// Tools that are installed and did not answer.
+    var problems: [String] = []
     var loaded = false
 }
 
@@ -145,7 +147,14 @@ struct TUICleanupState {
     var lastFreed: Int64 = 0
     var lastFailures = 0
     var lastRefused = 0
+    /// What the last batch left behind, and why — one line per target and reason.
     var issues: [String] = []
+    /// Why the ticked rows cannot be emptied yet, when they cannot. The rest of
+    /// the list may still be on its way: only what is ticked counts.
+    var waitsFor: String?
+    /// The target being emptied: "Homebrew — 3 of 7".
+    var progress: String?
+    var isStopping = false
 
     var selected: [TUICleanupRow] { rows.filter(\.selected) }
     var totalFound: Int64 { rows.reduce(0) { $0 + $1.bytes } }
@@ -226,6 +235,7 @@ enum TUIRequest {
     case toggleAll
     case confirmClean
     case reloadCleanup
+    case stopCleaning
 
     /// Re-run the query behind a read-only table (Kubernetes, containers).
     case reloadTable
@@ -275,6 +285,7 @@ protocol TUIHost: AnyObject {
     func toggleCleanup(_ id: String)
     func toggleAllCleanup()
     func cleanSelected()
+    func stopCleaning()
 
     func loadTable(_ kind: TUITableKind)
     func table(_ kind: TUITableKind) -> TUITable?

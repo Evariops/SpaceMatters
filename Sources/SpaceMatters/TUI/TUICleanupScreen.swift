@@ -21,7 +21,9 @@ struct TUICleanupScreen {
         switch state.phase {
         case .idle: return "looking for caches and build output…"
         case .sizing: return "measuring \(Format.plural(Int64(state.rows.count), "target")) — \(Format.bytes(state.totalFound)) so far"
-        case .cleaning: return "emptying \(Format.plural(Int64(state.selected.count), "target"))…"
+        case .cleaning:
+            let what = state.progress ?? Format.plural(Int64(state.selected.count), "target")
+            return state.isStopping ? "stopping — \(what)" : "emptying \(what)"
         case .ready:
             var text = "\(Format.plural(Int64(state.rows.count), "target")) · \(Format.bytes(state.totalFound)) found"
             if state.totalSelected > 0 { text += " · \(Format.bytes(state.totalSelected)) selected" }
@@ -36,7 +38,10 @@ struct TUICleanupScreen {
         }
     }
 
-    var hints: [String] { ["↑↓ move", "space pick", "a all", "⏎ empty", "r refresh", "esc back"] }
+    var hints: [String] {
+        if state.phase == .cleaning { return ["↑↓ move", "s stop here", "esc back — it goes on"] }
+        return ["↑↓ move", "space pick", "a all", "⏎ empty", "r refresh", "esc back"]
+    }
 
     var selected: TUICleanupRow? {
         guard let selectedID else { return state.rows.first }
@@ -60,6 +65,7 @@ struct TUICleanupScreen {
         case .char("a"): return .toggleAll
         case .enter, .char("c"): return .confirmClean
         case .char("r"): return .reloadCleanup
+        case .char("s"): return state.phase == .cleaning ? .stopCleaning : .none
         case .char("m"): return .menu
         case .char("?"): return .help
         case .escape, .char("q"), .left, .char("h"), .backspace: return .back
@@ -90,6 +96,8 @@ struct TUICleanupScreen {
 
     // MARK: Rendering
 
+    private static let listedIssues = 6
+
     mutating func body(width: Int, height: Int) -> [String] {
         listHeight = max(0, height)
         let rows = ordered
@@ -113,7 +121,11 @@ struct TUICleanupScreen {
         }
         if !state.issues.isEmpty {
             lines.append(("", .blank))
-            for issue in state.issues.prefix(3) { lines.append(("  ⚠︎ " + TextCell.oneLine(issue), .heading)) }
+            for issue in state.issues.prefix(Self.listedIssues) {
+                lines.append(("  ⚠︎ " + TextCell.oneLine(issue), .heading))
+            }
+            let more = state.issues.count - Self.listedIssues
+            if more > 0 { lines.append(("  and \(more) more — all in ~/Library/Logs/SpaceMatters", .heading)) }
         }
 
         if let position = lines.firstIndex(where: { $0.kind.isSelected }) {

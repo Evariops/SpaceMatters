@@ -106,7 +106,14 @@ final class AppTUIHost: TUIHost {
             state.lastFreed = cleanupController.lastFreed
             state.lastFailures = cleanupController.lastFailures
             state.lastRefused = cleanupController.lastRefused
-            state.issues = cleanupController.lastNativeIssues
+            state.issues = (cleanupController.outcome?.targets ?? []).flatMap { target in
+                target.problems.map { "\(target.name) — \($0)" }
+            }
+            state.waitsFor = cleanupController.cleanWaitsFor
+            if let progress = cleanupController.progress {
+                state.progress = "\(progress.name) — \(progress.rank) of \(progress.count)"
+                state.isStopping = progress.isStopping
+            }
             return state
         }
     }
@@ -121,16 +128,19 @@ final class AppTUIHost: TUIHost {
 
     func reloadSources() {
         startJob("Looking for disks, machines and clusters…") { [weak self] in
-            // Every probe shells out; off the main actor, as the splash does.
-            let found = await Task.detached(priority: .userInitiated) { () -> TUISources in
-                var s = TUISources()
-                s.volumes = Volume.mounted()
-                s.machines = VMProbe.detect()
-                s.contexts = K8sProbe.contexts()
-                s.engines = ContainerProbe.detect()
-                s.loaded = true
-                return s
-            }.value
+            // Side by side, off the main actor, as the splash does: a runtime that
+            // hangs delays nothing but itself.
+            async let volumes = OwnThread.run("volumes", within: 10) { Volume.mounted() }
+            async let machines = VMProbe.detect()
+            async let contexts = K8sProbe.contexts()
+            async let engines = ContainerProbe.detect()
+            let answers = await (machines, contexts, engines)
+            let disks = await volumes
+            let found = TUISources(
+                volumes: disks ?? [], machines: answers.0.items, contexts: answers.1.items, engines: answers.2.items,
+                problems: (disks == nil ? ["the disks could not be listed: one of them is not answering"] : [])
+                    + answers.0.problems + answers.1.problems + answers.2.problems,
+                loaded: true)
             self?.withLock { $0.sourcesValue = found }
             return nil
         }
@@ -240,9 +250,11 @@ final class AppTUIHost: TUIHost {
 
     // MARK: Cleanup
 
-    func loadCleanup() { onMain { [cleanupController] in cleanupController.load() } }
+    func loadCleanup() { onMain { [cleanupController] in cleanupController.refresh() } }
     func toggleCleanup(_ id: String) { onMain { [cleanupController] in cleanupController.toggle(id) } }
     func toggleAllCleanup() { onMain { [cleanupController] in cleanupController.toggleAll() } }
+
+    func stopCleaning() { onMain { [cleanupController] in cleanupController.stopCleaning() } }
 
     func cleanSelected() {
         let state = cleanup
@@ -253,8 +265,10 @@ final class AppTUIHost: TUIHost {
             await cleanupController.cleanSelected()
             let failures = cleanupController.lastFailures
             let refused = cleanupController.lastRefused
-            let issues = cleanupController.lastNativeIssues.count
-            var text = "Freed \(Format.bytes(cleanupController.lastFreed))"
+            let outcome = cleanupController.outcome ?? .init()
+            let issues = outcome.targets.filter { !$0.problems.isEmpty }.count
+            var text = "Freed \(Format.bytes(outcome.freed))"
+            if !outcome.notReached.isEmpty { text += " before you stopped" }
             if failures > 0 { text += " · \(Format.plural(Int64(failures), "item")) could not be removed" }
             if refused > 0 { text += " · \(Format.plural(Int64(refused), "path")) refused by the safety check" }
             if issues > 0 { text += " · \(Format.plural(Int64(issues), "target")) reported a problem, see the end of the list" }
@@ -278,7 +292,7 @@ final class AppTUIHost: TUIHost {
         guard !already else { return }
 
         let started = job(kind.loadingLabel) { [weak self] in
-            let table = await Task.detached(priority: .userInitiated) { TUITableBuilder.build(kind) }.value
+            let table = await TUITableBuilder.build(kind)
             self?.withLock {
                 $0.tables[key] = table
                 $0.tablesInFlight.remove(key)
@@ -360,37 +374,42 @@ private extension TUITableKind {
 /// off the main actor — every call here shells out to `kubectl` or `podman`.
 enum TUITableBuilder {
 
-    static func build(_ kind: TUITableKind) -> TUITable {
+    static func build(_ kind: TUITableKind) async -> TUITable {
         switch kind {
-        case .kubernetes(let context): return kubernetes(context: context)
-        case .containers(let id): return containers(engineID: id)
+        case .kubernetes(let context): return await kubernetes(context: context)
+        case .containers(let id): return await containers(engineID: id)
         }
     }
 
-    private static func kubernetes(context: String) -> TUITable {
-        if let problem = HeadlessScan.problem(withContext: context) {
-            var table = TUITable()
-            table.title = "Kubernetes — \(context)"
-            table.subtitle = problem
-            return table
+    /// The table of a source that would not answer: no rows, and the reason where
+    /// the totals would be.
+    private static func unanswered(_ title: String, _ reason: String) -> TUITable {
+        var table = TUITable()
+        table.title = title
+        table.subtitle = reason
+        table.footnote = "Nothing could be read — press r to ask again."
+        return table
+    }
+
+    /// Said with the totals: the footnote, which has the reasons, only shows once
+    /// the rows leave it room.
+    private static func incomplete(_ problems: [String]) -> String { problems.isEmpty ? "" : " · incomplete" }
+
+    private static func kubernetes(context: String) async -> TUITable {
+        let volumes: K8sVolumes
+        do {
+            volumes = try await K8sVolumes.read(context: context)
+        } catch {
+            return unanswered("Kubernetes — \(context)", VMProbe.reason(error))
         }
-        var pvcs = K8sQueries.pvcs(context: context)
-        var usage: [String: Int64] = [:]
-        for node in K8sQueries.nodeNames(context: context) {
-            for (key, value) in K8sQueries.nodeUsage(context: context, node: node) { usage[key] = value }
-        }
-        pvcs = pvcs.map { pvc in
-            var copy = pvc
-            if let used = usage[pvc.id] { copy.used = used }
-            return copy
-        }
-        pvcs.sort { $0.capacity > $1.capacity }
+        let pvcs = volumes.pvcs.sorted { $0.capacity > $1.capacity }
 
         let capacity = pvcs.reduce(0) { $0 + $1.capacity }
         let used = pvcs.compactMap(\.used).reduce(0, +)
         var table = TUITable()
         table.title = "Kubernetes — \(context)"
         table.subtitle = "\(pvcs.count) PVCs · \(Format.bytes(capacity)) provisioned · \(Format.bytes(used)) used"
+            + incomplete(volumes.problems)
         table.columns = [
             .init(title: "capacity", width: 10, alignRight: true),
             .init(title: "used", width: 10, alignRight: true, priority: 1),
@@ -408,29 +427,37 @@ enum TUITableBuilder {
                 fraction: pvc.usageFraction,
                 dim: pvc.phase != "Bound")
         }
-        let pvs = K8sQueries.pvs(context: context).filter(\.reclaimable)
-        if !pvs.isEmpty {
+        let pvs = volumes.pvs.filter(\.reclaimable)
+        var notes = volumes.problems
+        if pvcs.isEmpty {
+            notes.append("No PVC in this context.")
+        } else if !pvs.isEmpty {
             let bytes = pvs.reduce(0) { $0 + $1.capacity }
-            table.footnote = "\(pvs.count) released/available PVs — \(Format.bytes(bytes)) reclaimable"
+            notes.append("\(pvs.count) released/available PVs — \(Format.bytes(bytes)) reclaimable")
         }
-        if pvcs.isEmpty { table.footnote = "No PVC in this context." }
+        table.footnote = notes.isEmpty ? nil : notes.joined(separator: " · ")
         return table
     }
 
-    private static func containers(engineID: String) -> TUITable {
-        var table = TUITable()
-        guard let engine = ContainerProbe.detect().first(where: { $0.id == engineID }) else {
-            table.title = "Containers"
-            table.footnote = "No reachable container engine."
-            return table
+    private static func containers(engineID: String) async -> TUITable {
+        let found = await ContainerProbe.detect()
+        guard let engine = found.items.first(where: { $0.id == engineID }) else {
+            return unanswered("Containers", found.problems.first ?? "\(engineID) is not running")
         }
-        let snapshot = ContainerQueries.fetchAll(engine)
+        let snapshot: ContainerQueries.Snapshot
+        do {
+            snapshot = try await ContainerQueries.fetchAll(engine)
+        } catch {
+            return unanswered("\(engine.displayName) — images, containers and volumes", VMProbe.reason(error))
+        }
+        var table = TUITable()
         let reclaimable = snapshot.df.reduce(0) { $0 + $1.reclaimable }
         table.title = "\(engine.displayName) — images, containers and volumes"
         table.subtitle = snapshot.df
             .map { "\($0.type) \(Format.bytes($0.size))" }
             .joined(separator: " · ")
             + (reclaimable > 0 ? " · \(Format.bytes(reclaimable)) reclaimable" : "")
+            + incomplete(snapshot.problems)
         table.columns = [
             .init(title: "size", width: 10, alignRight: true),
             .init(title: "kind", width: 10, priority: 2),
@@ -457,7 +484,9 @@ enum TUITableBuilder {
                                       "\(container.name) (\(container.image))"],
                               fraction: fraction(container.size), dim: !container.running))
         }
-        table.footnote = "Read-only here — pruning images stays in the app, where it names what it removes."
+        table.footnote = (snapshot.problems
+            + ["Read-only here — pruning images stays in the app, where it names what it removes."])
+            .joined(separator: " · ")
         return table
     }
 }

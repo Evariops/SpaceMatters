@@ -61,6 +61,7 @@ final class CommandScanner: ScanBackend {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.environment = ProcessRunner.environment(for: executable)
         let outPipe = Pipe()
         let errPipe = Pipe()
         process.standardOutput = outPipe

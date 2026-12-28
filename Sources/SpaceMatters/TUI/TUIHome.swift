@@ -163,6 +163,8 @@ struct TUIHome {
             lines.append(("", .blank))
             lines.append(("Probing podman, kubectl and the mounted volumes…", .heading))
         }
+        if !sources.problems.isEmpty { lines.append(("", .blank)) }
+        for problem in sources.problems { lines.append(("  ⚠︎ " + TextCell.oneLine(problem), .heading)) }
 
         if let cursor = lines.firstIndex(where: { $0.kind == .selected }) {
             if cursor < scrollTop { scrollTop = cursor }

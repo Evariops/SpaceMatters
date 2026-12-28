@@ -102,8 +102,8 @@ enum TemporaryFiles {
     }
 
     /// The target, or nil when no temporary folder holds anything dormant.
-    static func discover(roots: [String], now: Date = Date()) -> Cleanable? {
-        let found = candidates(roots: roots, now: now)
+    static func discover(roots: [String], now: Date = Date(), stop: StopFlag = StopFlag()) -> Cleanable? {
+        let found = candidates(roots: roots, now: now, stop: stop)
         guard !found.isEmpty else { return nil }
         return row(found.sorted(),
                    locationLabel: "\(found.count) item\(found.count == 1 ? "" : "s") in \(rootsLabel(roots))")
@@ -117,7 +117,8 @@ enum TemporaryFiles {
 
     /// Every dormant entry of the user's own in `roots`.
     static func candidates(roots: [String], uid: uid_t = getuid(), now: Date = Date(),
-                           dormancy: TimeInterval = dormancy, maxDepth: Int = maxDepth) -> [String] {
+                           dormancy: TimeInterval = dormancy, maxDepth: Int = maxDepth,
+                           stop: StopFlag = StopFlag()) -> [String] {
         let cutoff = Int64(now.timeIntervalSince1970 - dormancy)
         var files: [String] = []
         var tops: [Node] = []
@@ -142,7 +143,9 @@ enum TemporaryFiles {
                 }
             }
         }
-        return files + select(walk(tops, maxDepth: maxDepth, cutoff: cutoff), cutoff: cutoff)
+        let walked = walk(tops, maxDepth: maxDepth, cutoff: cutoff, stop: stop)
+        // Half a walk vouches for nothing: what it had not read yet may be in use.
+        return stop.isRaised ? [] : files + select(walked, cutoff: cutoff)
     }
 
     /// True while nothing in `path` has changed for `dormancy` and nothing in
@@ -254,14 +257,14 @@ enum TemporaryFiles {
     /// read any further: nothing in it can change that verdict, and the
     /// verdict is all the caller uses. That is also what makes the re-check
     /// at clean time cheap for an entry that came back to life.
-    static func walk(_ tops: [Node], maxDepth: Int, cutoff: Int64) -> [Node] {
+    static func walk(_ tops: [Node], maxDepth: Int, cutoff: Int64, stop: StopFlag = StopFlag()) -> [Node] {
         let state = WalkState(nodes: tops, maxDepth: maxDepth, cutoff: cutoff)
         var level = tops.indices.map { WalkState.Work(path: tops[$0].path, node: $0, depth: 1) }
         let workers = max(2, min(ProcessInfo.processInfo.activeProcessorCount, 12))
-        while !level.isEmpty {
+        while !level.isEmpty, !stop.isRaised {
             state.begin(level)
             DispatchQueue.concurrentPerform(iterations: min(workers, level.count)) { _ in
-                state.drain()
+                state.drain(until: stop)
             }
             level = state.next
         }
@@ -312,10 +315,10 @@ private final class WalkState: @unchecked Sendable {
         next = []
     }
 
-    func drain() {
+    func drain(until stop: StopFlag) {
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.bufferSize, alignment: 16)
         defer { buffer.deallocate() }
-        while let work = claim() { read(work, buffer: buffer) }
+        while !stop.isRaised, let work = claim() { read(work, buffer: buffer) }
     }
 
     private func claim() -> Work? {

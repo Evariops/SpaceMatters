@@ -412,6 +412,9 @@ final class TUIApp {
         case .reloadCleanup:
             host.loadCleanup()
 
+        case .stopCleaning:
+            host.stopCleaning()
+
         case .reloadTable:
             if let kind = tableScreen?.kind { host.loadTable(kind) }
         }
@@ -583,16 +586,26 @@ final class TUIApp {
         }
         let state = host.cleanup
         let picked = state.selected
-        guard state.phase == .ready else {
-            note = state.phase == .cleaning ? "Already emptying" : "Still measuring — the sizes have to be real first"
+        guard state.phase != .cleaning else {
+            note = "Already emptying"
             return
         }
         guard !picked.isEmpty else {
-            note = "Nothing picked — space ticks a row, a selects the regenerable ones"
+            note = state.phase == .ready
+                ? "Nothing picked — space ticks a row, a selects the regenerable ones"
+                : "Still measuring — nothing picked yet"
+            return
+        }
+        // What is ticked has to be measured; the rest of the list need not be.
+        guard state.waitsFor == nil, picked.allSatisfy(\.isSelectable) else {
+            note = (state.waitsFor ?? "Still measuring what is picked") + " — the sizes have to be real first"
             return
         }
         let targets = Format.plural(Int64(picked.count), "target")
-        var facts: [Paragraph] = [.prose("\(Format.bytes(state.totalSelected)) across \(targets)")]
+        var facts: [Paragraph] = [
+            .prose("\(Format.bytes(state.totalSelected)) across \(targets)"),
+            .prose("Deleted for good: nothing goes through the Trash, and there is no undo."),
+        ]
         let lost = picked.filter { !$0.regenerable }.map { TextCell.visible($0.name) }
         if !lost.isEmpty {
             facts.append(.prose("NOT regenerable, these bytes do not come back: " + lost.joined(separator: ", ")))
@@ -811,6 +824,7 @@ final class TUIApp {
                 "a         tick every regenerable target",
                 "⏎ or c    empty what is ticked (asks first)",
                 "r         measure everything again",
+                "s         stop while it is emptying — what is gone stays gone",
             ]
         case .home:
             lines += [

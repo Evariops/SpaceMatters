@@ -19,19 +19,21 @@ struct ContainerResultView: View {
             toolbar
             Divider().overlay(theme.separator)
 
-            if controller.state == .loading {
-                VStack(spacing: 10) {
-                    ProgressView()
-                    Text("Querying \(controller.engineName)…")
-                        .font(theme.font(12)).foregroundStyle(theme.textSecondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(theme.windowBackground)
-            } else {
+            if case .failed(let reason) = controller.state {
+                FailurePane(title: "\(controller.engineName) did not say what it stores", message: reason,
+                            retry: { controller.refresh() })
+            } else if controller.hasContent {
                 summaryStrip
                 Divider().overlay(theme.separator)
                 outline
+                ProblemLines(problems: controller.problems)
+            } else {
+                WaitingPane(title: "Asking \(controller.engineName) what it stores…", step: controller.step,
+                            stop: { controller.cancelLoad() })
             }
+            // At the bottom: it comes and goes, and nothing above may move under
+            // the pointer when it does.
+            actionLine
         }
         .background(theme.windowBackground)
         // Exactly one alert modifier. SwiftUI presents a single alert per view,
@@ -112,16 +114,16 @@ struct ContainerResultView: View {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
             .buttonStyle(.plain).foregroundStyle(theme.textPrimary)
+            .disabled(!controller.canRefresh)
+            .help("Ask \(controller.engineName) again (⌘R)")
 
             Divider().frame(height: theme.scaled(22)).overlay(theme.separator)
             Text("\(controller.engineName) containers")
                 .font(theme.font(13, .semibold))
                 .foregroundStyle(theme.textPrimary)
 
-            if let action = controller.runningAction {
-                ProgressView().controlSize(.small)
-                Text("\(action)…")
-                    .font(theme.font(11)).foregroundStyle(theme.textSecondary)
+            if controller.state == .loading, controller.hasContent, controller.runningAction == nil {
+                RefreshStatus(step: controller.step, stop: { controller.cancelLoad() })
             }
 
             Spacer()
@@ -135,6 +137,46 @@ struct ContainerResultView: View {
         .font(theme.font(13)).controlSize(theme.controlSize)
         .padding(.horizontal, 14).padding(.vertical, 9)
         .background(theme.panelBackground)
+    }
+
+    // MARK: Running action
+
+    /// The action under way, then what it came to. It is there again on the way
+    /// back from another screen, where it goes on.
+    @ViewBuilder
+    private var actionLine: some View {
+        if let action = controller.runningAction {
+            statusBar {
+                ProgressView().controlSize(.small)
+                Text("\(controller.runningEngine) — \(action)…")
+            } button: {
+                Button(controller.isStoppingAction ? "Stopping…" : "Stop", action: controller.stopAction)
+                    .disabled(controller.isStoppingAction)
+                    .help("Stop here: what is already gone stays gone, the rest stays in place.")
+            }
+        } else if let outcome = controller.lastOutcome {
+            statusBar {
+                Image(systemName: "info.circle").foregroundStyle(theme.accent).accessibilityHidden(true)
+                Text(outcome).textSelection(.enabled)
+            } button: {
+                Button("Dismiss", action: controller.dismissOutcome)
+            }
+        }
+    }
+
+    private func statusBar(@ViewBuilder _ content: () -> some View,
+                           @ViewBuilder button: () -> some View) -> some View {
+        VStack(spacing: 0) {
+            Divider().overlay(theme.separator)
+            HStack(spacing: 10) {
+                content()
+                Spacer(minLength: 8)
+                button().controlSize(.small)
+            }
+            .font(theme.font(11)).foregroundStyle(theme.textPrimary)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(theme.panelBackground)
+        }
     }
 
     // MARK: Summary
@@ -175,11 +217,13 @@ struct ContainerResultView: View {
                     .font(theme.font(10, .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(Capsule().fill(theme.warningFill))
+                    // Not the colour of the buttons beside it: this one deletes
+                    // nothing.
+                    .background(Capsule().fill(theme.accentFill))
             }
             .buttonStyle(.plain)
-            .disabled(controller.runningAction != nil)
-            .opacity(controller.runningAction != nil ? 0.5 : 1)
+            .disabled(!controller.canAct)
+            .opacity(controller.canAct ? 1 : 0.5)
 
             Text(trimFootnote(disk))
                 .font(theme.font(9)).foregroundStyle(theme.textSecondary)
@@ -234,8 +278,8 @@ struct ContainerResultView: View {
                         .background(Capsule().fill(theme.warningFill))
                 }
                 .buttonStyle(.plain)
-                .disabled(controller.runningAction != nil)
-                .opacity(controller.runningAction != nil ? 0.5 : 1)
+                .disabled(!controller.canAct)
+                .opacity(controller.canAct ? 1 : 0.5)
                 .accessibilityLabel("Reclaim unused \(title.lowercased())")
                 Text("\(Format.bytes(reclaimable)) reclaimable")
                     .font(theme.font(9)).foregroundStyle(theme.textSecondary)
@@ -309,22 +353,40 @@ struct ContainerResultView: View {
                 fraction: ratio(image.size, max),
                 indent: indent,
                 isExpanded: controller.expandedImages.contains(image.id),
+                canRemove: controller.canAct,
                 onToggle: { controller.toggle(image) },
                 onRemove: { pending = .remove(image) }
             )
             if controller.expandedImages.contains(image.id) {
-                let layers = controller.layers(for: image)
-                let maxLayer = layers.map(\.size).max() ?? 1
-                if layers.isEmpty {
-                    Text("  loading layers…")
-                        .font(theme.font(11)).foregroundStyle(theme.textSecondary)
-                        .padding(.leading, theme.scaled(40 + indent)).padding(.vertical, 4)
-                }
-                ForEach(layers) { layer in
-                    LayerRow(layer: layer, fraction: ratio(layer.size, maxLayer))
-                }
+                layerRows(for: image, indent: indent)
             }
         }
+    }
+
+    @ViewBuilder
+    private func layerRows(for image: CImage, indent: CGFloat) -> some View {
+        switch controller.layers(for: image) {
+        case .loading:
+            layerNote("Loading layers…", indent: indent)
+        case .loaded(let layers):
+            let maxLayer = layers.map(\.size).max() ?? 1
+            if layers.isEmpty { layerNote("\(controller.engineName) lists no layers for it.", indent: indent) }
+            ForEach(layers) { layer in
+                LayerRow(layer: layer, fraction: ratio(layer.size, maxLayer))
+            }
+        case .failed(let reason):
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                layerNote("Layers not listed — \(reason)", indent: indent)
+                Button("Try Again") { controller.loadLayersIfNeeded(image) }
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private func layerNote(_ text: String, indent: CGFloat) -> some View {
+        Text(text)
+            .font(theme.font(11)).foregroundStyle(theme.textSecondary)
+            .padding(.leading, theme.scaled(42 + indent)).padding(.vertical, 4)
     }
 
     private func sectionHeader(_ title: String, count: Int, note: String? = nil) -> some View {
@@ -351,22 +413,26 @@ struct ContainerResultView: View {
     /// word means for that kind before anything is deleted. The images case
     /// carries the one genuine surprise: nothing-references-it includes tagged
     /// images the user pulled on purpose, which the list shows as `unused` too.
+    /// Containers and volumes are named: there are few of them, and a volume's
+    /// name is all that says what it holds.
     private func pruneAlert(_ kind: PruneKind) -> Alert {
-        let (title, row, detail, action): (String, CDFRow?, String, () -> Void) = {
+        let (title, row, names, detail, action): (String, CDFRow?, [String], String, () -> Void) = {
             switch kind {
             case .images:
-                return ("Remove every unused image?", controller.imagesRow,
+                return ("Remove every unused image?", controller.imagesRow, [],
                         "Unused means no container references it — including tagged images you "
                         + "pulled deliberately. Anything a container uses, running or stopped, is "
                         + "left alone. Re-pulling needs network access.",
                         controller.pruneImages)
             case .containers:
                 return ("Remove every stopped container?", controller.containersRow,
+                        controller.stoppedContainers.map(\.name),
                         "Running containers are left alone. A stopped container's writable layer "
                         + "goes with it — named volumes do not.",
                         controller.pruneContainers)
             case .volumes:
                 return ("Remove every unused volume?", controller.volumesRow,
+                        controller.unusedVolumes.map(\.name),
                         "Unused means no container references it. Volume contents are data, not a "
                         + "cache: nothing regenerates them.",
                         controller.pruneVolumes)
@@ -374,16 +440,20 @@ struct ContainerResultView: View {
         }()
         return Alert(
             title: Text(title),
-            message: Text(pruneScope(row) + detail + "\n\nThis can't be undone."),
+            message: Text(pruneScope(row, names: names) + detail + "\n\nThis can't be undone."),
             primaryButton: .destructive(Text("Remove unused"), action: action),
             secondaryButton: .cancel()
         )
     }
 
-    /// How much a prune is about to take, as the engine last counted it.
-    private func pruneScope(_ row: CDFRow?) -> String {
-        guard let row, row.total > row.active else { return "" }
-        return "\(row.total - row.active) of \(row.total), \(Format.bytes(row.reclaimable)) reclaimable.\n\n"
+    /// How much a prune is about to take, as the engine last counted it, and from
+    /// what.
+    private func pruneScope(_ row: CDFRow?, names: [String]) -> String {
+        let unused = row.map { max(0, $0.total - $0.active) } ?? 0
+        let listed = ContainerController.listed(names, total: unused)
+        guard let row, unused > 0 else { return listed.isEmpty ? "" : listed + "\n\n" }
+        return "\(unused) of \(row.total), \(Format.bytes(row.reclaimable)) reclaimable"
+            + (listed.isEmpty ? "." : ":\n" + listed) + "\n\n"
     }
 
     private func removeAlert(_ image: CImage) -> Alert {
@@ -402,6 +472,10 @@ struct ContainerResultView: View {
         )
     }
 }
+
+/// Kept free at the end of the image and group rows, so the sizes line up beside
+/// the button that removes an image.
+private let trailingButtonWidth: CGFloat = 22
 
 /// One identity — a tag and every image that still answers, or used to answer,
 /// to it. The line the user actually wants: which tag is holding the space, and
@@ -462,7 +536,7 @@ private struct ImageGroupRow: View {
                 .foregroundStyle(theme.textSecondary)
                 .frame(width: theme.scaled(66), alignment: .trailing)
         }
-        .padding(.horizontal, 10).padding(.vertical, 5)
+        .padding(.leading, 10).padding(.trailing, 10 + theme.scaled(trailingButtonWidth)).padding(.vertical, 5)
         .background(hovering ? theme.rowHover : .clear)
         .contentShape(Rectangle())
     }
@@ -484,6 +558,7 @@ private struct ImageRow: View {
     let fraction: Double
     var indent: CGFloat = 0
     let isExpanded: Bool
+    let canRemove: Bool
     let onToggle: () -> Void
     let onRemove: () -> Void
     @Environment(\.theme) private var theme
@@ -492,8 +567,25 @@ private struct ImageRow: View {
     var body: some View {
         Button(action: onToggle) { label }
             .buttonStyle(RowButtonStyle())
-            .onHover { hovering = $0 }
             .accessibilityValue(isExpanded ? "expanded" : "collapsed")
+            // Beside the row's button rather than inside it: a button nested in
+            // another one is never reached.
+            .overlay(alignment: .trailing) {
+                Button(action: onRemove) {
+                    Image(systemName: "trash")
+                        .font(theme.font(11))
+                        .foregroundStyle(theme.textSecondary)
+                        .frame(width: theme.scaled(trailingButtonWidth)).frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .opacity(!canRemove ? 0.2 : hovering ? 1 : 0.5)
+                .disabled(!canRemove)
+                .help("Remove this image…")
+                .accessibilityLabel("Remove \(image.name)")
+                .padding(.trailing, 6)
+            }
+            .onHover { hovering = $0 }
             .help(image.origin == .superseded
                   ? "This image used to carry \(image.name). A newer build or pull took the tag."
                   : image.name)
@@ -501,7 +593,8 @@ private struct ImageRow: View {
                 Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(image.id, forType: .string) } label: {
                     Label("Copy Image ID", systemImage: "doc.on.doc")
                 }
-                Button(role: .destructive, action: onRemove) { Label("Remove Image", systemImage: "trash") }
+                Button(role: .destructive, action: onRemove) { Label("Remove Image…", systemImage: "trash") }
+                    .disabled(!canRemove)
             }
     }
 
@@ -564,7 +657,8 @@ private struct ImageRow: View {
             }
             .frame(width: theme.scaled(76), alignment: .trailing)
         }
-        .padding(.leading, theme.scaled(10 + indent)).padding(.trailing, 10).padding(.vertical, 4)
+        .padding(.leading, theme.scaled(10 + indent)).padding(.trailing, 10 + theme.scaled(trailingButtonWidth))
+        .padding(.vertical, 4)
         .background(hovering ? theme.rowHover : .clear)
         .contentShape(Rectangle())
     }
@@ -638,6 +732,12 @@ private struct VolumeRow: View {
             Image(systemName: "externaldrive.fill").font(theme.font(10)).foregroundStyle(theme.textSecondary).frame(width: theme.scaled(14))
             Text(volume.name).font(theme.font(12)).foregroundStyle(theme.textPrimary).lineLimit(1).truncationMode(.middle)
             Spacer()
+            // What "Reclaim unused" takes, told apart before it is asked for.
+            if !volume.inUse {
+                Text("unused").font(theme.font(9, .bold)).foregroundStyle(theme.warning)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Capsule().fill(theme.badgeFill(theme.warning)))
+            }
             if volume.size > 0 {
                 Text(Format.bytes(volume.size)).font(theme.font(11).monospacedDigit()).foregroundStyle(theme.textSecondary)
             }

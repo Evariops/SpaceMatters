@@ -335,11 +335,12 @@ enum CleanupEngine {
     /// UI honest: a relocated cache is never shown, sized through its link, and
     /// then refused at cleaning time with gigabytes left on screen.
     static func detect(_ catalog: [Cleanable], allowedRoot: String = NSHomeDirectory(),
-                       temporaryRoots: [String] = TemporaryFiles.roots()) -> [Cleanable] {
+                       temporaryRoots: [String] = TemporaryFiles.roots(),
+                       volume: VolumeOf = volumeOnDisk) -> [Cleanable] {
         catalog.compactMap { item in
             let existing = item.paths.filter { path in
                 switch item.fence {
-                case .home: passesFence(path, allowedRoot: allowedRoot)
+                case .home: passesFence(path, allowedRoot: allowedRoot, volume: volume)
                 case .temporary: TemporaryFiles.passesFence(path, roots: temporaryRoots)
                 }
             }
@@ -378,8 +379,9 @@ enum CleanupEngine {
     ///
     /// Counting matches `clean`: `exact: false`, so every hard link is counted,
     /// like the file removal that follows. Runs off the main thread; the pool
-    /// is not shared, so callers size one item at a time.
-    static func size(of item: Cleanable) -> Measure {
+    /// is not shared, so callers size one item at a time. Raising `stop` ends the
+    /// walk early, and what it returns then means nothing.
+    static func size(of item: Cleanable, stop: StopFlag = StopFlag()) -> Measure {
         let total = FSNode(name: "cleanup", parent: nil)
         var seeds: [DirectoryScanner.Seed] = []
         var deniedRoot = false
@@ -413,6 +415,7 @@ enum CleanupEngine {
         }
         let scanner = DirectoryScanner(root: total, seeds: seeds)
         scanner.start()
+        stop.whenRaised { scanner.cancel() }
         scanner.waitUntilFinished()
         return .sized(total.sizeOnDisk + looseBytes)
     }
@@ -422,10 +425,13 @@ enum CleanupEngine {
     struct CleanResult: Equatable, Sendable {
         var removed = 0
         var failed = 0
-        /// Paths refused by the safety fence (outside `allowedRoot`, or a
-        /// symlinked root) — a bug indicator, surfaced rather than swallowed.
+        /// Paths refused by the safety fence (outside `allowedRoot`, a symlinked
+        /// root, another volume) — a bug indicator, surfaced rather than swallowed.
         var refused = 0
     }
+
+    /// Told of each path that stays, and why, as a person would be.
+    typealias Kept = (_ path: String, _ why: String) -> Void
 
     /// Delete each of the item's paths, or their children, per `item.removal`.
     /// For a cache the paths themselves survive (tools expect their cache
@@ -434,72 +440,150 @@ enum CleanupEngine {
     /// **once fully resolved** and be a real directory — a symlinked root, a
     /// symlinked *intermediate* component (`~/.gradle` → an external volume) or
     /// a `..` escape are all refused, so a cache relocated elsewhere is never
-    /// chased.
+    /// chased. Neither is one on another volume, and nothing that has a volume
+    /// mounted somewhere inside it is removed.
+    ///
+    /// Raising `stop` ends it between two paths, or two children of a cache: each
+    /// is removed whole or not at all.
     ///
     /// Concurrency note: the checks and the removals are separate syscalls
     /// (TOCTOU). The fence defends against catalog bugs and relocated caches —
     /// not against code already running as the same user, which could delete
     /// anything directly and gains nothing from racing this loop.
     static func clean(_ item: Cleanable, allowedRoot: String = NSHomeDirectory(),
-                      temporaryRoots: [String] = TemporaryFiles.roots()) -> CleanResult {
-        if item.fence == .temporary { return cleanTemporary(item, roots: temporaryRoots) }
+                      temporaryRoots: [String] = TemporaryFiles.roots(),
+                      volume: VolumeOf = volumeOnDisk, mounts: [String]? = mountPoints(),
+                      stop: StopFlag = StopFlag(), kept: Kept = { _, _ in }) -> CleanResult {
+        // Nothing is worth downloading in order to delete it: what is only in
+        // iCloud stays there, and is reported.
+        DatalessPolicy.withoutDownloading {
+            item.fence == .temporary
+                ? cleanTemporary(item, roots: temporaryRoots, mounts: mounts, stop: stop, kept: kept)
+                : cleanHome(item, allowedRoot: allowedRoot, volume: volume, mounts: mounts, stop: stop, kept: kept)
+        }
+    }
+
+    private static func cleanHome(_ item: Cleanable, allowedRoot: String, volume: VolumeOf, mounts: [String]?,
+                                  stop: StopFlag, kept: Kept) -> CleanResult {
         var result = CleanResult()
-        let fm = FileManager.default
+        func fail(_ path: String, _ why: String) { result.failed += 1; kept(path, why) }
+        func refuse(_ path: String, _ why: String) { result.refused += 1; kept(path, why) }
+        func remove(_ path: String) {
+            // Asked of the mount table, not of the tree: one lookup, however deep
+            // the volume sits.
+            if let obstacle = mountObstacle(path, mounts) { return refuse(path, obstacle) }
+            // removeItem on a symlink deletes the link, not its target.
+            do {
+                try FileManager.default.removeItem(atPath: path)
+                result.removed += 1
+            } catch { fail(path, Reason.of(error)) }
+        }
 
         for root in item.paths {
+            if stop.isRaised { break }
             var rootStat = stat()
             if lstat(root, &rootStat) != 0 {
                 // A vanished root is nothing to clean, not a fence violation —
                 // a native cleaner may have removed the directory outright.
-                if errno != ENOENT { result.failed += 1 }
+                if errno != ENOENT { fail(root, Reason.of(errno)) }
                 continue
             }
-            guard passesFence(root, allowedRoot: allowedRoot) else {
-                result.refused += 1
+            guard passesFence(root, allowedRoot: allowedRoot, volume: volume) else {
+                refuse(root, isOnSameVolume(root, as: allowedRoot, volume: volume) ? Reason.fence : Reason.otherVolume)
                 continue
             }
             // Same answer as a temporary entry that came back to life: left
             // alone, and counted as not removed.
             guard CleanupDiscovery.stillQualifies(root, as: item.proof) else {
-                result.failed += 1
+                fail(root, Reason.changed)
                 continue
             }
             if item.removal == .directory {
                 // The fence has already established that `root` is a real
                 // directory inside the home, reached without crossing a
                 // symlink; removeItem then never escapes it.
-                do {
-                    try fm.removeItem(atPath: root)
-                    result.removed += 1
-                } catch {
-                    result.failed += 1
-                }
+                remove(root)
                 continue
             }
-            guard let children = try? fm.contentsOfDirectory(atPath: root) else {
-                result.failed += 1
+            guard let children = try? FileManager.default.contentsOfDirectory(atPath: root) else {
+                fail(root, Reason.unreadable)
                 continue
             }
             for child in children {
+                if stop.isRaised { break }
                 let childPath = root + "/" + child
                 // A volume mounted inside a cache is not the cache's data: skip
                 // it like the sizing walk does. Same family as fence refusals.
                 var st = stat()
                 if lstat(childPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR,
-                   st.st_dev != rootStat.st_dev {
-                    result.refused += 1
+                   volume(childPath, st) != volume(root, rootStat) {
+                    refuse(childPath, Reason.mountInside)
                     continue
                 }
-                // removeItem on a symlink deletes the link, not its target.
-                do {
-                    try fm.removeItem(atPath: childPath)
-                    result.removed += 1
-                } catch {
-                    result.failed += 1
-                }
+                remove(childPath)
             }
         }
         return result
+    }
+
+    /// Why something was left where it is, in the words of the outcome shown.
+    enum Reason {
+        static let fence = "outside what may be cleaned"
+        static let otherVolume = "on another volume than the home folder"
+        static let mountInside = "another volume is mounted there"
+        static let mountsUnknown = "macOS did not say whether another volume is mounted there"
+        static let changed = "changed since it was listed, so it was left alone"
+        static let inUse = "in use again since it was listed"
+        static let unreadable = "could not be read"
+
+        static func of(_ code: Int32) -> String {
+            switch code {
+            case EACCES, EPERM: "permission denied"
+            case EBUSY, ETXTBSY: "in use"
+            case EDEADLK: "stored in iCloud only"
+            case ENOTEMPTY: "something was still writing to it"
+            default: String(cString: strerror(code)).lowercased()
+            }
+        }
+
+        /// Foundation wraps the code that says something in one that does not.
+        static func of(_ error: Error) -> String {
+            var next: NSError? = error as NSError
+            while let error = next {
+                if error.domain == NSPOSIXErrorDomain { return of(Int32(error.code)) }
+                next = error.userInfo[NSUnderlyingErrorKey] as? NSError
+            }
+            return (error as NSError).code == NSFileWriteNoPermissionError ? of(EACCES) : error.localizedDescription
+        }
+    }
+
+    // MARK: Volumes
+
+    /// The volume a folder is on. Injectable: a test cannot mount a disk.
+    typealias VolumeOf = @Sendable (_ path: String, _ st: stat) -> dev_t
+    static let volumeOnDisk: VolumeOf = { $1.st_dev }
+
+    /// Everything mounted right now, as the kernel has it: asking does not wait
+    /// for a server that is gone. Nil when it would not say.
+    static func mountPoints() -> [String]? {
+        #if canImport(Darwin)
+        return MountInfo.mountPoints()
+        #else
+        return []
+        #endif
+    }
+
+    /// Why removing `path` could reach into another volume, or nil when it cannot.
+    /// Not being able to tell is a reason too.
+    static func mountObstacle(_ path: String, _ mounts: [String]?) -> String? {
+        var st = stat()
+        // A file holds nothing, and a link goes as a link.
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        guard let mounts, var real = TemporaryFiles.realPath(path) else { return Reason.mountsUnknown }
+        #if canImport(Darwin)
+        real = MountInfo.reachable(real)
+        #endif
+        return mounts.contains { $0 == real || $0.hasPrefix(real + "/") } ? Reason.mountInside : nil
     }
 
     /// Remove each temporary-folder entry itself, after asking again what
@@ -509,20 +593,29 @@ enum CleanupEngine {
     /// longer passes the fence is a refusal, like any other. `now` is
     /// injectable because a fixture cannot be made old: nothing sets a ctime
     /// back.
-    static func cleanTemporary(_ item: Cleanable, roots: [String], now: Date = Date()) -> CleanResult {
+    static func cleanTemporary(_ item: Cleanable, roots: [String], now: Date = Date(),
+                               mounts: [String]? = mountPoints(), stop: StopFlag = StopFlag(), kept: Kept = { _, _ in }) -> CleanResult {
         var result = CleanResult()
         for path in item.paths {
+            if stop.isRaised { break }
             var st = stat()
             if lstat(path, &st) != 0 {
-                if errno != ENOENT { result.failed += 1 }
+                if errno != ENOENT { result.failed += 1; kept(path, Reason.of(errno)) }
                 continue
             }
             guard TemporaryFiles.passesFence(path, roots: roots) else {
                 result.refused += 1
+                kept(path, Reason.fence)
                 continue
             }
             guard TemporaryFiles.isDormant(path, now: now) else {
                 result.failed += 1
+                kept(path, Reason.inUse)
+                continue
+            }
+            if let obstacle = mountObstacle(path, mounts) {
+                result.refused += 1
+                kept(path, obstacle)
                 continue
             }
             // removeItem deletes a symlink met inside as a link, never its target.
@@ -531,6 +624,7 @@ enum CleanupEngine {
                 result.removed += 1
             } catch {
                 result.failed += 1
+                kept(path, Reason.of(error))
             }
         }
         return result
@@ -538,13 +632,22 @@ enum CleanupEngine {
 
     /// The full fence, shared by `detect`, `clean` and `CleanupDiscovery` so
     /// they always agree: textual prefix (cheap, fail-closed), a real
-    /// non-symlink directory, and a fully-resolved form still strictly inside
-    /// the resolved fence. Discovery calls it too — a discovered path gets no
-    /// weaker a check than a hand-written one.
-    static func passesFence(_ root: String, allowedRoot: String) -> Bool {
+    /// non-symlink directory, on the fence's own volume, and a fully-resolved form
+    /// still strictly inside the resolved fence. Discovery calls it too — a
+    /// discovered path gets no weaker a check than a hand-written one.
+    static func passesFence(_ root: String, allowedRoot: String, volume: VolumeOf = volumeOnDisk) -> Bool {
         let fence = allowedRoot.hasSuffix("/") ? allowedRoot : allowedRoot + "/"
         return root.hasPrefix(fence) && root != fence && isRealDirectory(root)
+            && isOnSameVolume(root, as: allowedRoot, volume: volume)
             && staysInsideFence(root, allowedRoot: allowedRoot)
+    }
+
+    /// A folder mounted inside the home is a relocated one like any other: a
+    /// share, a VM's disk, another machine's files. Only the path looks local.
+    static func isOnSameVolume(_ path: String, as allowedRoot: String, volume: VolumeOf = volumeOnDisk) -> Bool {
+        var st = stat(), fence = stat()
+        guard lstat(path, &st) == 0, stat(allowedRoot, &fence) == 0 else { return false }
+        return volume(path, st) == volume(allowedRoot, fence)
     }
 
     /// uv `link-mode = symlink` makes every virtualenv point INTO the cache:

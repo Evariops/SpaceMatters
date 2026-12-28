@@ -236,10 +236,17 @@ struct DirectoryTable: NSViewRepresentable {
             controller.setListSelection(ids, primary: primaryIdx.map { rows[$0] })
         }
 
-        /// The rows that say what isn't listed aren't items.
+        /// The rows that say what isn't listed aren't items: the arrow keys step
+        /// over one, and a click on it leaves the selection where it was.
         func tableView(_ tableView: NSTableView,
                        selectionIndexesForProposedSelection proposed: IndexSet) -> IndexSet {
-            proposed.filteredIndexSet { $0 < rows.count && !Self.isNote(rows[$0]) }
+            let items = proposed.filteredIndexSet { $0 < rows.count && !Self.isNote(rows[$0]) }
+            guard items.isEmpty, let note = proposed.first else { return items }
+            let next = note > tableView.selectedRow ? note + 1 : note - 1
+            guard NSApp.currentEvent?.type == .keyDown, rows.indices.contains(next), !Self.isNote(rows[next]) else {
+                return tableView.selectedRowIndexes
+            }
+            return IndexSet(integer: next)
         }
 
         private static func isNote(_ row: ScanController.OutlineRow) -> Bool {

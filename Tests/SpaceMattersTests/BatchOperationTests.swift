@@ -318,4 +318,32 @@ import Foundation
         var count: Int { lock.withLock { value } }
         func increment() { lock.withLock { value += 1 } }
     }
+
+    // MARK: Mounted volumes
+
+    /// A share mounted in a scanned folder is not counted in it, and is somebody
+    /// else's: neither way of deleting may take it along.
+    @Test(arguments: [true, false])
+    func aFolderWithAVolumeMountedInItStays(permanently: Bool) async throws {
+        let (c, root) = try await scanned(["keep/share/theirs.dat": 4096, "other/mine.dat": 4096])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let real = try #require(TemporaryFiles.realPath(root.path))
+        c.mountPoints = { ["/", real + "/keep/share"] }
+        let keep = try child(c, "keep")
+        let target = try #require(c.deletionTarget(directory: keep))
+        let outcome = await c.remove(target, permanently: permanently)
+        guard case .failed(let reason) = outcome else { Issue.record("\(outcome)"); return }
+        #expect(reason.contains("another volume is mounted there"))
+        #expect(FileManager.default.fileExists(atPath: root.path + "/keep/share/theirs.dat"))
+        #expect(!keep.isDetached)
+
+        // What macOS does not say is not taken for granted.
+        c.mountPoints = { nil }
+        guard case .failed = await c.remove(target, permanently: permanently) else {
+            Issue.record("deleted without knowing"); return
+        }
+        c.mountPoints = { ["/", real + "/keep/share"] }
+        #expect(await c.remove(directory: try child(c, "other"), permanently: true), "a folder beside it can go")
+        #expect(c.root?.fileCount.load(ordering: .relaxed) == 1)
+    }
 }

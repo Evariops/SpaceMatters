@@ -32,7 +32,17 @@ Minutes can pass between the list and the click. Right before removing a path, t
 
 ### 2.4 The fence
 
-Whatever produced the path, it must resolve, symbolic links included, to a place inside the target's fence (the home folder, or the temporary folders), and never to the fence itself. A target's own tool (`go clean -modcache`, `brew cleanup`) is preferred only when it does the job better than removing the folder.
+Whatever produced the path, it must resolve, symbolic links included, to a place inside the target's fence (the home folder, or the temporary folders), and never to the fence itself.
+
+What is mounted inside the home folder is not part of it: a disk image, a share or a virtual machine's files hold somebody else's data under a familiar path. The searches do not enter another volume, a path on another volume than the home folder is refused, and so is a folder with a mount point anywhere inside it, since removing the folder would empty what is mounted there. The mount points are read again for every target, and the volume of a path right before it is removed. When it cannot be established, the path is kept. Deleting a scanned folder, to the Trash or for good, is refused for the same reason: the scan leaves out what is mounted, so the size on screen does not announce it.
+
+A target's own tool (`go clean -modcache`, `brew cleanup`) is preferred only when it does the job better than removing the folder.
+
+### 2.5 For good, and one target at a time
+
+The pass does not go through the Trash, and its confirmation says so. It needs only the ticked rows to be measured, not the rest of the list. While it runs it names the target and its rank, and it can be stopped: a removal ends between two items, a vendor's tool is told to wind up. What is gone is gone, what was not reached is listed as not touched. Leaving the screen stops nothing; quitting asks first. In the end each target says what was freed, measured again, and what stayed with the reason: in use, not readable, no longer eligible, on another volume.
+
+Pruning containers follows the same rules through the engine's own commands. The confirmation names the volumes and the containers about to go (the first ten, then how many more): `--all` includes named volumes, and nothing regenerates their contents.
 
 ## 3. Deleting from a scan
 
